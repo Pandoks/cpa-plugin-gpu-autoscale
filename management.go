@@ -3,7 +3,6 @@ package main
 import (
 	_ "embed"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -131,52 +130,52 @@ func listModelsResponse(cb string) pluginapi.ManagementResponse {
 		byProvider[m.Provider] = append(byProvider[m.Provider], m)
 	}
 
-	provs := allProviders()
-	providerViews := make([]providerView, 0, len(provs))
+	providers := allProviders()
+	providerViews := make([]providerView, 0, len(providers))
 	depByModelID := map[string]*deployment{}
 	pricesByProvider := map[string]map[string]float64{}
 	statusFailed := map[string]bool{}
 
-	for _, p := range provs {
-		pid := p.id()
-		configured := providerCredential(pid) != ""
-		pv := providerView{
-			ID:         pid,
+	for _, p := range providers {
+		providerID := p.id()
+		configured := providerCredential(providerID) != ""
+		view := providerView{
+			ID:         providerID,
 			Label:      p.label(),
 			Configured: configured,
 			GPUs:       []gpuOption{},
 			ColdStart:  p.coldStart(),
 		}
 		if !configured {
-			statusFailed[pid] = true
-			providerViews = append(providerViews, pv)
+			statusFailed[providerID] = true
+			providerViews = append(providerViews, view)
 			continue
 		}
 
 		gpus, gpuErr := p.gpus(cb, nil, false)
 		if gpuErr != nil {
-			pv.Error = gpuErr.Error()
+			view.Error = gpuErr.Error()
 		} else if gpus != nil {
-			pv.GPUs = gpus
+			view.GPUs = gpus
 			prices := make(map[string]float64, len(gpus))
 			for _, g := range gpus {
 				prices[g.Name] = g.USDPerHour
 			}
-			pricesByProvider[pid] = prices
+			pricesByProvider[providerID] = prices
 		}
 
-		if group := byProvider[pid]; len(group) > 0 {
+		if group := byProvider[providerID]; len(group) > 0 {
 			deps, statusErr := p.status(cb, group)
 			if statusErr != nil {
-				statusFailed[pid] = true
-				pv.Error = statusErr.Error()
+				statusFailed[providerID] = true
+				view.Error = statusErr.Error()
 			} else {
 				for id, dep := range deps {
 					depByModelID[id] = dep
 				}
 			}
 		}
-		providerViews = append(providerViews, pv)
+		providerViews = append(providerViews, view)
 	}
 
 	views := make([]modelView, 0, len(models))
@@ -218,10 +217,10 @@ func listModelsResponse(cb string) pluginapi.ManagementResponse {
 			USDPerHour:        usd,
 			Error:             modelStore.provisionError(m.ID),
 		}
-		if _, known := getProvider(m.Provider); !known {
+		if _, err := lookupProvider(m.Provider); err != nil {
 			v.Status = "unknown"
 			if v.Error == "" {
-				v.Error = fmt.Sprintf("unknown provider %q", m.Provider)
+				v.Error = err.Error()
 			}
 		} else if statusFailed[m.Provider] {
 			v.Status = "unknown"
@@ -253,22 +252,25 @@ func setAPIKeyResponse(body []byte) pluginapi.ManagementResponse {
 	if err := json.Unmarshal(body, &req); err != nil {
 		return jsonResponse(http.StatusBadRequest, map[string]string{"error": "decode request: " + err.Error()})
 	}
-	provID := strings.TrimSpace(req.Provider)
-	if provID == "" {
-		provID = providerDeepInfra
+
+	providerID := strings.TrimSpace(req.Provider)
+	if providerID == "" {
+		providerID = providerDeepInfra
 	}
-	p, err := lookupProvider(provID)
+	p, err := lookupProvider(providerID)
 	if err != nil {
 		return jsonResponse(http.StatusBadRequest, map[string]string{"error": err.Error()})
 	}
+
 	key := strings.TrimSpace(req.APIKey)
 	if err := p.validateCredential(key); err != nil {
 		return jsonResponse(http.StatusBadRequest, map[string]string{"error": err.Error()})
 	}
-	if err := saveProviderCredential(provID, key); err != nil {
+
+	if err := saveProviderCredential(providerID, key); err != nil {
 		return jsonResponse(http.StatusInternalServerError, map[string]string{"error": "could not save API key: " + err.Error()})
 	}
-	return jsonResponse(http.StatusOK, map[string]any{"ok": true, "provider": provID, "configured": true})
+	return jsonResponse(http.StatusOK, map[string]any{"ok": true, "provider": providerID, "configured": true})
 }
 
 func addModelResponse(body []byte) pluginapi.ManagementResponse {
@@ -301,12 +303,14 @@ func updateModelResponse(cb string, body []byte) pluginapi.ManagementResponse {
 	if err := m.validate(); err != nil {
 		return jsonResponse(http.StatusBadRequest, map[string]string{"error": err.Error()})
 	}
+
 	unlock := modelStore.lock(m.ID)
 	defer unlock()
 	old, ok := modelStore.get(m.ID)
 	if !ok {
 		return jsonResponse(http.StatusNotFound, map[string]string{"error": "model " + m.ID + " not found"})
 	}
+
 	m.DeployID, m.DeployName, m.GPU, m.Endpoint, m.EndpointKey = old.DeployID, old.DeployName, old.GPU, old.Endpoint, old.EndpointKey
 	redeploy := m.needsRedeploy(old) && (old.DeployID != "" || old.DeployName != "")
 	if redeploy {
@@ -316,10 +320,12 @@ func updateModelResponse(cb string, body []byte) pluginapi.ManagementResponse {
 		m.DeployID, m.DeployName, m.GPU, m.Endpoint, m.EndpointKey = "", "", "", "", ""
 		modelStore.clearRunning(m.ID)
 	}
+
 	changed := m.settingsChanged(old) // before update: the store owns &m afterwards and ensureRunning may write it
 	if err := modelStore.update(&m); err != nil {
 		return jsonResponse(http.StatusInternalServerError, map[string]string{"error": "could not persist model: " + err.Error()})
 	}
+
 	if changed {
 		modelStore.clearFailedGPUs(m.ID)
 	}

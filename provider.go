@@ -24,8 +24,7 @@ const (
 	gpuCacheTTL = 5 * time.Minute
 )
 
-// errReplace signals that a stopped deployment cannot restart in place and must be removed and
-// recreated without marking its GPU failed.
+// errReplace tells core to recreate the deployment without marking its GPU failed.
 var errReplace = errors.New("replace deployment")
 
 type httpDoFunc func(ctx context.Context, callbackID, method, url string, headers map[string][]string, body []byte) (*pluginapi.HTTPResponse, error)
@@ -87,15 +86,10 @@ func registerProvider(p provider) {
 	providersByID[id] = p
 }
 
-func getProvider(id string) (provider, bool) {
-	providersMu.RLock()
-	defer providersMu.RUnlock()
-	p, ok := providersByID[id]
-	return p, ok
-}
-
 func lookupProvider(id string) (provider, error) {
-	p, ok := getProvider(id)
+	providersMu.RLock()
+	p, ok := providersByID[id]
+	providersMu.RUnlock()
 	if !ok {
 		return nil, fmt.Errorf("unknown provider %q", id)
 	}
@@ -114,12 +108,22 @@ func allProviders() []provider {
 	return out
 }
 
+type providerHTTPError struct {
+	providerID string
+	status     int
+	message    string
+}
+
+func (e *providerHTTPError) Error() string {
+	return fmt.Sprintf("%s %d: %s", e.providerID, e.status, e.message)
+}
+
 func providerError(providerID string, status int, body []byte) error {
 	msg := strings.TrimSpace(string(body))
 	if len(msg) > 300 {
 		msg = msg[:300]
 	}
-	return fmt.Errorf("%s %d: %s", providerID, status, msg)
+	return &providerHTTPError{providerID: providerID, status: status, message: msg}
 }
 
 func missingCredentialError(p provider) error {
@@ -148,7 +152,6 @@ func randomEndpointKey() string {
 	return hex.EncodeToString(raw[:])
 }
 
-// rankGPUs orders wanted GPUs that are available and not recently failed, cheapest first (stable).
 func rankGPUs(wanted []string, catalog []gpuOption, failed map[string]bool) []string {
 	price := map[string]float64{}
 	for _, g := range catalog {

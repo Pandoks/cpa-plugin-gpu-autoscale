@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 )
@@ -42,10 +43,6 @@ type diDeployment struct {
 	FailReason string `json:"fail_reason"`
 	CreatedAt  string `json:"created_at"`
 	UpdatedAt  string `json:"updated_at"`
-	Settings   *struct {
-		MinInstances int `json:"min_instances"`
-		MaxInstances int `json:"max_instances"`
-	} `json:"settings"`
 }
 
 var diGone = map[string]bool{"deleted": true, "deleting": true}
@@ -62,16 +59,6 @@ func (d *diDeployment) toDeployment() *deployment {
 		FailReason: d.FailReason,
 		UpdatedAt:  updatedAt,
 	}
-}
-
-func (d *diDeployment) matchesModel(m *Model) bool {
-	if diGone[d.Status] {
-		return false
-	}
-	if m.DeployID != "" && d.DeployID == m.DeployID {
-		return true
-	}
-	return m.DeployName != "" && d.ModelName == m.DeployName
 }
 
 func (p *deepInfraProvider) authHeaders() (map[string][]string, error) {
@@ -104,6 +91,18 @@ func (p *deepInfraProvider) list(callbackID string) ([]diDeployment, error) {
 	return all, nil
 }
 
+func matchesDIName(listed, saved string) bool {
+	if listed == saved {
+		return true
+	}
+	// Pre-create names have no owner prefix; DeepInfra lists them as owner/name.
+	if strings.Contains(saved, "/") {
+		return false
+	}
+	_, suffix, ok := strings.Cut(listed, "/")
+	return ok && suffix == saved
+}
+
 func matchDIDeployment(all []diDeployment, m *Model) *deployment {
 	if m.DeployID != "" {
 		for i := range all {
@@ -114,7 +113,7 @@ func matchDIDeployment(all []diDeployment, m *Model) *deployment {
 	}
 	if m.DeployName != "" {
 		for i := range all {
-			if all[i].ModelName == m.DeployName && !diGone[all[i].Status] {
+			if !diGone[all[i].Status] && matchesDIName(all[i].ModelName, m.DeployName) {
 				return all[i].toDeployment()
 			}
 		}
@@ -123,9 +122,6 @@ func matchDIDeployment(all []diDeployment, m *Model) *deployment {
 }
 
 func (p *deepInfraProvider) status(callbackID string, models []*Model) (map[string]*deployment, error) {
-	if providerCredential(providerDeepInfra) == "" {
-		return nil, missingCredentialError(p)
-	}
 	needList := false
 	for _, m := range models {
 		if m.DeployID != "" || m.DeployName != "" {
@@ -133,14 +129,17 @@ func (p *deepInfraProvider) status(callbackID string, models []*Model) (map[stri
 			break
 		}
 	}
+
 	out := make(map[string]*deployment, len(models))
 	if !needList {
 		return out, nil
 	}
+
 	all, err := p.list(callbackID)
 	if err != nil {
 		return nil, err
 	}
+
 	for _, m := range models {
 		if dep := matchDIDeployment(all, m); dep != nil {
 			out[m.ID] = dep
@@ -203,15 +202,13 @@ func (p *deepInfraProvider) create(callbackID string, m *Model, gpu string) (*de
 	if err != nil {
 		return nil, err
 	}
-	name := m.DeployName
-	if name == "" {
-		name = deploymentName(m.ID, time.Now())
-	}
-	body, _ := json.Marshal(diCreateBody(m, gpu, name))
+
+	body, _ := json.Marshal(diCreateBody(m, gpu, m.DeployName))
 	resp, err := p.do(context.Background(), callbackID, "POST", p.baseURL+"/deploy/llm", headers, body)
 	if err != nil {
 		return nil, err
 	}
+
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		// A concurrent create may have won; adopt a live existing one.
 		if deps, findErr := p.status(callbackID, []*Model{m}); findErr == nil {
@@ -221,6 +218,7 @@ func (p *deepInfraProvider) create(callbackID string, m *Model, gpu string) (*de
 		}
 		return nil, providerError(providerDeepInfra, resp.StatusCode, resp.Body)
 	}
+
 	var dep diDeployment
 	if err := json.Unmarshal(resp.Body, &dep); err != nil {
 		return nil, fmt.Errorf("decode create response: %w", err)

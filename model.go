@@ -18,8 +18,6 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
-// Model is a user-defined GPU-autoscaled model, managed from the dashboard and persisted to the
-// state file so it survives restarts.
 type Model struct {
 	ID                string         `json:"id"`
 	Provider          string         `json:"provider,omitempty"`
@@ -67,7 +65,6 @@ func (m *Model) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// public returns a copy with secrets stripped for management API responses.
 func (m Model) public() Model {
 	m.EndpointKey = ""
 	return m
@@ -81,13 +78,15 @@ func (m *Model) validate() error {
 	if !modelIDPattern.MatchString(m.ID) {
 		return fmt.Errorf("invalid model id %q (allowed: letters, digits, . _ -, max 64)", m.ID)
 	}
-	prov := strings.TrimSpace(m.Provider)
-	if prov == "" {
-		prov = providerDeepInfra
+
+	providerID := strings.TrimSpace(m.Provider)
+	if providerID == "" {
+		providerID = providerDeepInfra
 	}
-	if _, ok := getProvider(prov); !ok {
-		return fmt.Errorf("unknown provider %q", m.Provider)
+	if _, err := lookupProvider(providerID); err != nil {
+		return err
 	}
+
 	if strings.Count(m.HFRepo, "/") != 1 || strings.TrimSpace(m.HFRepo) != m.HFRepo || m.HFRepo == "" {
 		return fmt.Errorf("invalid hf_repo %q (expected owner/name)", m.HFRepo)
 	}
@@ -104,12 +103,14 @@ func (m *Model) validate() error {
 		}
 		seen[gpu] = true
 	}
+
 	if m.Context <= 0 {
 		return fmt.Errorf("context must be positive")
 	}
 	if utf8.RuneCountInString(m.DisplayName) > 64 {
 		return fmt.Errorf("display name is longer than 64 characters")
 	}
+
 	for key, value := range m.GenerationConfig {
 		if !generationConfigKeys[key] {
 			return fmt.Errorf("unsupported generation_config key %q", key)
@@ -123,6 +124,7 @@ func (m *Model) validate() error {
 			return fmt.Errorf("speculative_config needs a method, e.g. dflash")
 		}
 	}
+
 	switch m.LoopGuard {
 	case "", loopGuardOff, loopGuardObserve, loopGuardOn:
 	default:
@@ -132,7 +134,7 @@ func (m *Model) validate() error {
 		return fmt.Errorf("max_input_tokens must not be negative")
 	}
 
-	if prov == providerDeepInfra {
+	if providerID == providerDeepInfra {
 		if m.Runtime != "" {
 			return fmt.Errorf("runtime is not supported on deepinfra")
 		}
@@ -148,17 +150,17 @@ func (m *Model) validate() error {
 		return nil
 	}
 
-	rt := m.Runtime
-	if rt == "" {
-		rt = runtimeVLLM
+	runtime := m.Runtime
+	if runtime == "" {
+		runtime = runtimeVLLM
 	}
-	switch rt {
+	switch runtime {
 	case runtimeVLLM, runtimeSGLang:
 	default:
 		return fmt.Errorf("runtime must be %s or %s, not %q", runtimeVLLM, runtimeSGLang, m.Runtime)
 	}
 	if m.DiskGB <= 0 {
-		return fmt.Errorf("disk_gb must be positive for %s", prov)
+		return fmt.Errorf("disk_gb must be positive for %s", providerID)
 	}
 	if m.Image != "" && strings.ContainsAny(m.Image, " \t\r\n") {
 		return fmt.Errorf("invalid image %q", m.Image)
@@ -166,7 +168,8 @@ func (m *Model) validate() error {
 	if m.Volume != "" && strings.ContainsAny(m.Volume, " \t\r\n") {
 		return fmt.Errorf("invalid volume %q", m.Volume)
 	}
-	if rt == runtimeSGLang {
+
+	if runtime == runtimeSGLang {
 		if len(m.GenerationConfig) > 0 {
 			return fmt.Errorf("generation_config is only supported with runtime vllm (sglang has no server-wide sampling override)")
 		}
@@ -193,6 +196,7 @@ func (m *Model) normalize() {
 	m.Runtime = strings.TrimSpace(m.Runtime)
 	m.Image = strings.TrimSpace(m.Image)
 	m.Volume = strings.TrimSpace(m.Volume)
+
 	if m.Provider != providerDeepInfra && m.Runtime == "" {
 		m.Runtime = runtimeVLLM
 	}
@@ -202,6 +206,7 @@ func (m *Model) normalize() {
 	if m.MaxBatchSize <= 0 {
 		m.MaxBatchSize = defaultMaxBatchSize
 	}
+
 	// Empty slices/maps mean "unset": the list view omits them, so keep them nil or an edit looks like a change.
 	if len(m.ExtraArgs) == 0 {
 		m.ExtraArgs = nil
@@ -216,8 +221,6 @@ func (m *Model) normalize() {
 
 var gpuPattern = regexp.MustCompile(`^(\d+)x(.+)$`)
 
-// needsRedeploy reports whether updating a model from old to m invalidates its deployment: any
-// setting baked in at creation changed, or its GPU was taken off the list.
 func (m *Model) needsRedeploy(old *Model) bool {
 	if old.GPU != "" && !slices.Contains(m.GPUs, old.GPU) {
 		return true
@@ -255,6 +258,7 @@ type store struct {
 	failedGPUs   map[string]map[string]int64
 	provisionErr map[string]string
 	path         string
+	dirty        bool
 
 	idLocksMu sync.Mutex
 	idLocks   map[string]*sync.Mutex
@@ -283,12 +287,12 @@ func (s *store) lock(id string) func() {
 	return l.Unlock
 }
 
-// load reads persisted models from path, falling back to deepinfra-autoscale-state.json in the
-// same directory when path does not exist yet. Saves always go to path.
 func (s *store) load(path string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.path = path
+	s.dirty = false
+
 	readPath := path
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -303,11 +307,13 @@ func (s *store) load(path string) {
 			return
 		}
 	}
+
 	var persisted []*Model
 	if err := json.Unmarshal(data, &persisted); err != nil {
 		hostLog("warn", fmt.Sprintf("gpu-autoscale: state file %s is corrupt, ignoring: %v", readPath, err))
 		return
 	}
+
 	s.models = make(map[string]*Model, len(persisted))
 	for _, m := range persisted {
 		m.normalize()
@@ -317,6 +323,7 @@ func (s *store) load(path string) {
 
 func (s *store) saveLocked() error {
 	if s.path == "" {
+		s.dirty = false
 		return nil
 	}
 	list := make([]*Model, 0, len(s.models))
@@ -337,6 +344,7 @@ func (s *store) saveLocked() error {
 	if err := os.Rename(tmp, s.path); err != nil {
 		return fmt.Errorf("rename state: %w", err)
 	}
+	s.dirty = false
 	return nil
 }
 
@@ -416,20 +424,22 @@ func (s *store) remove(id string) (*Model, bool) {
 	delete(s.failedGPUs, id)
 	delete(s.provisionErr, id)
 	if err := s.saveLocked(); err != nil {
+		s.dirty = true
 		hostLog("error", fmt.Sprintf("gpu-autoscale: persist after remove %s: %v", id, err))
 	}
 	return m, true
 }
 
-func (s *store) setDeployment(id, deployID, deployName, gpu, endpoint, endpointKey string) {
+func (s *store) setDeployment(id, deployID, deployName, gpu, endpoint, endpointKey string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	m, ok := s.models[id]
 	if !ok {
-		return
+		return nil
 	}
-	if m.DeployID == deployID && m.DeployName == deployName && m.GPU == gpu && m.Endpoint == endpoint && m.EndpointKey == endpointKey {
-		return
+	unchanged := m.DeployID == deployID && m.DeployName == deployName && m.GPU == gpu && m.Endpoint == endpoint && m.EndpointKey == endpointKey
+	if unchanged && !s.dirty {
+		return nil
 	}
 	m.DeployID = deployID
 	m.DeployName = deployName
@@ -437,8 +447,11 @@ func (s *store) setDeployment(id, deployID, deployName, gpu, endpoint, endpointK
 	m.Endpoint = endpoint
 	m.EndpointKey = endpointKey
 	if err := s.saveLocked(); err != nil {
+		s.dirty = true
 		hostLog("error", fmt.Sprintf("gpu-autoscale: persist deploy linkage %s: %v", id, err))
+		return err
 	}
+	return nil
 }
 
 func (s *store) markUsed(id string, now int64) {
@@ -524,9 +537,9 @@ func (m *Model) toModelInfo() pluginapi.ModelInfo {
 	if displayName == "" {
 		displayName = m.ID
 	}
-	provLabel := m.Provider
-	if p, ok := getProvider(m.Provider); ok {
-		provLabel = p.label()
+	providerLabel := m.Provider
+	if p, err := lookupProvider(m.Provider); err == nil {
+		providerLabel = p.label()
 	}
 	return pluginapi.ModelInfo{
 		ID:                         m.ID,
@@ -536,7 +549,7 @@ func (m *Model) toModelInfo() pluginapi.ModelInfo {
 		Type:                       "chat",
 		DisplayName:                displayName,
 		Name:                       name,
-		Description:                fmt.Sprintf("%s %s on %s", provLabel, m.HFRepo, strings.Join(m.GPUs, " or ")),
+		Description:                fmt.Sprintf("%s %s on %s", providerLabel, m.HFRepo, strings.Join(m.GPUs, " or ")),
 		ContextLength:              m.Context,
 		InputTokenLimit:            m.Context,
 		OutputTokenLimit:           m.Context,

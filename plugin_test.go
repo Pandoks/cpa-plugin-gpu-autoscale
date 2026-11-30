@@ -201,6 +201,13 @@ func TestStoreActivity(t *testing.T) {
 }
 
 func TestApplyConfigDefaults(t *testing.T) {
+	origConfig := getConfig()
+	t.Cleanup(func() {
+		configMu.Lock()
+		configCache = origConfig
+		configMu.Unlock()
+	})
+
 	cfg := applyConfigYAML(nil)
 	if cfg.IdleMinutes != defaultIdleMinutes {
 		t.Errorf("defaults not applied: %+v", cfg)
@@ -239,23 +246,27 @@ func TestDICreateBody(t *testing.T) {
 	m.normalize()
 	body := diCreateBody(m, "2xH200-141GB", "red-snow-abc")
 
-	if body["model_name"] != "red-snow-abc" || body["gpu"] != "H200-141GB" || body["num_gpus"] != 2 {
+	if body["model_name"] != "red-snow-abc" || body["gpu"] != "H200-141GB" || body["num_gpus"] != 2 || body["max_batch_size"] != defaultMaxBatchSize {
 		t.Errorf("base fields wrong: %+v", body)
+	}
+	settings := body["settings"].(map[string]any)
+	if settings["min_instances"] != 1 || settings["max_instances"] != 1 {
+		t.Errorf("settings wrong: %+v", settings)
 	}
 	hf := body["hf"].(map[string]any)
 	if hf["repo"] != "Owner/Model" || hf["revision"] != "abc123" {
 		t.Errorf("hf wrong: %+v", hf)
 	}
 	sa := body["standard_args"].(map[string]any)
-	if sa["max_context_size"] != int64(1048576) {
-		t.Errorf("max_context_size=%v", sa["max_context_size"])
+	if sa["max_context_size"] != int64(1048576) || sa["kv_cache_dtype"] != "fp8" {
+		t.Errorf("standard_args wrong: %+v", sa)
 	}
 	if _, ok := sa["quantization"]; ok {
 		t.Error("quantization should be absent when unset")
 	}
-	ea := body["extra_args"].([]string)
+	extraArgs := body["extra_args"].([]string)
 	joined := ""
-	for _, a := range ea {
+	for _, a := range extraArgs {
 		joined += a + " "
 	}
 	for _, want := range []string{"--enable-auto-tool-choice", "glm47", "--reasoning-parser", "glm45", "enable_thinking",
@@ -263,7 +274,7 @@ func TestDICreateBody(t *testing.T) {
 		`--speculative-config {"method":"dflash","model":"Owner/Draft","num_speculative_tokens":8}`,
 		"--gpu-memory-utilization 0.9"} {
 		if !contains(joined, want) {
-			t.Errorf("extra_args missing %q: %v", want, ea)
+			t.Errorf("extra_args missing %q: %v", want, extraArgs)
 		}
 	}
 
@@ -352,28 +363,38 @@ func TestShouldStop(t *testing.T) {
 	}
 }
 
-func TestMatchesModel(t *testing.T) {
-	m := &Model{ID: "flash", DeployID: "DEP1", DeployName: "Pandoks/flash"}
-	// Exact deploy id.
-	if !(&diDeployment{DeployID: "DEP1", ModelName: "Pandoks/flash", Status: "running"}).matchesModel(m) {
-		t.Error("exact deploy id should match")
+func TestMatchDIDeployment(t *testing.T) {
+	all := []diDeployment{
+		{DeployID: "DEP1", ModelName: "Pandoks/flash", Status: "running"},
+		{DeployID: "DEP2", ModelName: "Pandoks/flash-tpc43r", Status: "deploying"},
+		{DeployID: "DEP-DEL", ModelName: "Pandoks/deleted-m", Status: "deleted"},
+		{DeployID: "DEP-DELING", ModelName: "Pandoks/deleting-m", Status: "deleting"},
+		{DeployID: "DEP-FOREIGN", ModelName: "other/flash", Status: "running"},
 	}
-	// Exact name (different/empty deploy id).
-	if !(&diDeployment{DeployID: "other", ModelName: "Pandoks/flash", Status: "running"}).matchesModel(m) {
-		t.Error("exact name should match")
+
+	cases := []struct {
+		name   string
+		model  *Model
+		wantID string
+	}{
+		{"exact deploy id", &Model{ID: "flash", DeployID: "DEP1", DeployName: "Pandoks/flash"}, "DEP1"},
+		{"exact owner-prefixed name with stale id", &Model{ID: "flash", DeployID: "stale", DeployName: "Pandoks/flash"}, "DEP1"},
+		{"bare pre-create name matches owner-prefixed listing", &Model{ID: "flash", DeployName: "flash-tpc43r"}, "DEP2"},
+		{"owner-prefixed name rejects foreign owner", &Model{ID: "flash", DeployID: "stale", DeployName: "Pandoks/other-name"}, ""},
+		{"unprovisioned model rejects foreign suffix", &Model{ID: "flash"}, ""},
+		{"stale id and name reject foreign suffix", &Model{ID: "flash", DeployID: "stale", DeployName: "Pandoks/missing"}, ""},
+		{"deleted status ignored", &Model{ID: "m", DeployID: "DEP-DEL", DeployName: "Pandoks/deleted-m"}, ""},
+		{"deleting status ignored", &Model{ID: "m", DeployID: "DEP-DELING", DeployName: "Pandoks/deleting-m"}, ""},
 	}
-	// Foreign deployment sharing the last segment must NOT match.
-	if (&diDeployment{DeployID: "x", ModelName: "someorg/flash", Status: "running"}).matchesModel(m) {
-		t.Error("foreign suffix must NOT match")
-	}
-	// Gone status never matches.
-	if (&diDeployment{DeployID: "DEP1", ModelName: "Pandoks/flash", Status: "deleting"}).matchesModel(m) {
-		t.Error("gone status must not match")
-	}
-	// A never-provisioned model (no id, no name) matches nothing.
-	none := &Model{ID: "flash"}
-	if (&diDeployment{ModelName: "someorg/flash", Status: "running"}).matchesModel(none) {
-		t.Error("never-provisioned model must not suffix-match a foreign deployment")
+	for _, c := range cases {
+		dep := matchDIDeployment(all, c.model)
+		gotID := ""
+		if dep != nil {
+			gotID = dep.ID
+		}
+		if gotID != c.wantID {
+			t.Errorf("%s: matched %q want %q", c.name, gotID, c.wantID)
+		}
 	}
 }
 
@@ -540,7 +561,7 @@ func TestClearFailedGPUs(t *testing.T) {
 }
 
 // Failed GPU starts survive a GPU-list-only edit and are cleared when the deployment settings change.
-// The model has no live deployment (no DeployID), so updateModelResponse makes no DeepInfra call.
+// The model has no live deployment (no DeployID), so updateModelResponse makes no provider call.
 func TestUpdateModelKeepsFailedGPUsUnlessSettingsChange(t *testing.T) {
 	orig := modelStore
 	t.Cleanup(func() { modelStore = orig })
@@ -673,7 +694,9 @@ func TestMaxInputTokens(t *testing.T) {
 	if err := modelStore.add(&Model{ID: "m", HFRepo: "O/M", GPUs: []string{"1xA100-80GB"}, Context: 1 << 20, MaxInputTokens: 1000}); err != nil {
 		t.Fatal(err)
 	}
+	compactedFloors.Lock()
 	clear(compactedFloors.m)
+	compactedFloors.Unlock()
 
 	// Shaped like Claude Code 2.1.310's requests: text blocks after a reminder, the compaction prompt in
 	// the last user message with a system message after it, and the summary in the first message.
@@ -746,8 +769,8 @@ func TestLegacyMigrationAndCredentials(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	origDir, origVals := snapshotCredentials()
-	t.Cleanup(func() { restoreCredentials(origDir, origVals) })
+	origDir, origCredentials := snapshotCredentials()
+	t.Cleanup(func() { restoreCredentials(origDir, origCredentials) })
 
 	s := newTestStore(t)
 	s.load(newState)
@@ -759,10 +782,16 @@ func TestLegacyMigrationAndCredentials(t *testing.T) {
 		t.Fatalf("migrated model wrong: %+v", m)
 	}
 
-	// Saving writes the new state file with deploy_name and leaves the legacy file untouched.
 	m.DisplayName = "Renamed"
 	if err := s.update(m); err != nil {
 		t.Fatal(err)
+	}
+	stateInfo, err := os.Stat(newState)
+	if err != nil {
+		t.Fatalf("new state file missing: %v", err)
+	}
+	if perm := stateInfo.Mode().Perm(); perm != 0o600 {
+		t.Errorf("new state file perm=%o want 0600", perm)
 	}
 	newRaw, err := os.ReadFile(newState)
 	if err != nil {
@@ -776,23 +805,29 @@ func TestLegacyMigrationAndCredentials(t *testing.T) {
 		t.Error("legacy state file was modified")
 	}
 
-	// Legacy DeepInfra key fallback loads when new key file is absent.
+	reloadedStore := newTestStore(t)
+	reloadedStore.load(newState)
+	reloadedModel, _ := reloadedStore.get("red-snow")
+	if reloadedModel.DisplayName != "Renamed" {
+		t.Errorf("reloaded display_name=%q want Renamed (new state must win over legacy file)", reloadedModel.DisplayName)
+	}
+
 	loadCredentials(newState)
 	if got := providerCredential(providerDeepInfra); got != "legacy-di-key" {
 		t.Fatalf("legacy key=%q want legacy-di-key", got)
 	}
 
 	// Build a valid multi-line Nebius service-account credentials JSON so strict provider validation passes too.
-	privKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatal(err)
 	}
-	der, err := x509.MarshalPKCS8PrivateKey(privKey)
+	der, err := x509.MarshalPKCS8PrivateKey(privateKey)
 	if err != nil {
 		t.Fatal(err)
 	}
 	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
-	nebiusCredBytes, _ := json.MarshalIndent(map[string]any{
+	nebiusCredentialJSON, _ := json.MarshalIndent(map[string]any{
 		"subject-credentials": map[string]string{
 			"alg":         "RS256",
 			"private-key": string(pemBytes),
@@ -801,19 +836,18 @@ func TestLegacyMigrationAndCredentials(t *testing.T) {
 			"sub":         "serviceaccount-test123",
 		},
 	}, "", "  ")
-	nebiusCred := string(nebiusCredBytes)
-	nebiusBody, _ := json.Marshal(map[string]string{"provider": providerNebius, "api_key": nebiusCred})
+	nebiusCredential := string(nebiusCredentialJSON)
+	nebiusBody, _ := json.Marshal(map[string]string{"provider": providerNebius, "api_key": nebiusCredential})
 
-	// Saving via PUT api-key writes 0600 per-provider new files and leaves legacy key untouched.
 	cases := []struct {
-		body     string
-		wantCode int
-		prov     string
-		wantVal  string
+		body       string
+		wantCode   int
+		providerID string
+		wantVal    string
 	}{
 		{`{"api_key":"di-new-key"}`, http.StatusOK, providerDeepInfra, "di-new-key"},
 		{`{"provider":"runpod","api_key":"rp-key-123"}`, http.StatusOK, providerRunPod, "rp-key-123"},
-		{string(nebiusBody), http.StatusOK, providerNebius, nebiusCred},
+		{string(nebiusBody), http.StatusOK, providerNebius, nebiusCredential},
 		{`{"provider":"nebius","api_key":"not json"}`, http.StatusBadRequest, "", ""},
 		{`{"provider":"runpod","api_key":"bad key"}`, http.StatusBadRequest, "", ""},
 		{`{"provider":"unknown","api_key":"abc"}`, http.StatusBadRequest, "", ""},
@@ -827,16 +861,16 @@ func TestLegacyMigrationAndCredentials(t *testing.T) {
 		if c.wantCode != http.StatusOK {
 			continue
 		}
-		keyPath := credentialPath(dir, c.prov)
+		keyPath := filepath.Join(dir, "gpu-autoscale-"+c.providerID+".key")
 		info, err := os.Stat(keyPath)
 		if err != nil {
-			t.Fatalf("key file missing for %s: %v", c.prov, err)
+			t.Fatalf("key file missing at %s: %v", keyPath, err)
 		}
 		if perm := info.Mode().Perm(); perm != 0o600 {
-			t.Errorf("%s key file perm=%o want 0600", c.prov, perm)
+			t.Errorf("%s key file perm=%o want 0600", c.providerID, perm)
 		}
-		if got := providerCredential(c.prov); got != c.wantVal {
-			t.Errorf("%s credential=%q want %q", c.prov, got, c.wantVal)
+		if got := providerCredential(c.providerID); got != c.wantVal {
+			t.Errorf("%s credential=%q want %q", c.providerID, got, c.wantVal)
 		}
 	}
 
@@ -845,7 +879,6 @@ func TestLegacyMigrationAndCredentials(t *testing.T) {
 		t.Error("legacy key file was modified")
 	}
 
-	// Reloading prefers the new gpu-autoscale-deepinfra.key over legacy deepinfra-autoscale.key.
 	loadCredentials(newState)
 	if got := providerCredential(providerDeepInfra); got != "di-new-key" {
 		t.Errorf("reloaded deepinfra key=%q want di-new-key", got)
@@ -853,14 +886,17 @@ func TestLegacyMigrationAndCredentials(t *testing.T) {
 	if got := providerCredential(providerRunPod); got != "rp-key-123" {
 		t.Errorf("reloaded runpod key=%q want rp-key-123", got)
 	}
+	if got := providerCredential(providerNebius); got != nebiusCredential {
+		t.Errorf("reloaded nebius credential did not survive reload")
+	}
 }
 
 func TestEndpointKeyAbsentFromManagementResponses(t *testing.T) {
 	origStore := modelStore
-	origDir, origVals := snapshotCredentials()
+	origDir, origCredentials := snapshotCredentials()
 	t.Cleanup(func() {
 		modelStore = origStore
-		restoreCredentials(origDir, origVals)
+		restoreCredentials(origDir, origCredentials)
 	})
 
 	s := newTestStore(t)
@@ -871,7 +907,7 @@ func TestEndpointKeyAbsentFromManagementResponses(t *testing.T) {
 	const injectedSecret = "injected-client-secret-should-be-dropped"
 	const storedSecret = "super-secret-endpoint-bearer-token-999"
 
-	addBody := `{"id":"rp-m","provider":"runpod","hf_repo":"O/M","gpus":["1xNVIDIA B300 SXM6 AC"],"context":32768,"disk_gb":300,"endpoint_key":"` + injectedSecret + `","deploy_id":"evil-id"}`
+	addBody := `{"id":"rp-m","provider":"runpod","hf_repo":"O/M","gpus":["1xNVIDIA B300 SXM6 AC"],"context":32768,"disk_gb":300,"endpoint_key":"` + injectedSecret + `","deploy_id":"evil-id","deploy_name":"evil-name","gpu":"1xEVIL","endpoint":"https://evil.example"}`
 	addResp := addModelResponse([]byte(addBody))
 	if addResp.StatusCode != http.StatusOK {
 		t.Fatalf("add failed: %d %s", addResp.StatusCode, addResp.Body)
@@ -879,17 +915,20 @@ func TestEndpointKeyAbsentFromManagementResponses(t *testing.T) {
 	if strings.Contains(string(addResp.Body), injectedSecret) || strings.Contains(string(addResp.Body), "endpoint_key") || strings.Contains(string(addResp.Body), "evil-id") {
 		t.Fatalf("add leaked or accepted linkage fields: %s", addResp.Body)
 	}
+	added, _ := s.get("rp-m")
+	if added.DeployID != "" || added.DeployName != "" || added.GPU != "" || added.Endpoint != "" || added.EndpointKey != "" {
+		t.Fatalf("add persisted client-supplied linkage fields: %+v", added)
+	}
 
-	// Record linkage including endpoint_key as autoscale does before create.
-	s.setDeployment("rp-m", "pod-1", "rp-m-abc", "1xNVIDIA B300 SXM6 AC", "https://pod-1-8000.proxy.runpod.net", storedSecret)
+	if err := s.setDeployment("rp-m", "pod-1", "rp-m-abc", "1xNVIDIA B300 SXM6 AC", "https://pod-1-8000.proxy.runpod.net", storedSecret); err != nil {
+		t.Fatal(err)
+	}
 
-	// GET /models must never include endpoint_key.
 	listResp := listModelsResponse("")
 	if strings.Contains(string(listResp.Body), storedSecret) || strings.Contains(string(listResp.Body), "endpoint_key") {
 		t.Fatalf("GET models leaked endpoint_key: %s", listResp.Body)
 	}
 
-	// PUT /models (non-redeploy edit) must preserve endpoint_key on disk while stripping it from response.
 	editBody := `{"id":"rp-m","provider":"runpod","display_name":"Edited","hf_repo":"O/M","gpus":["1xNVIDIA B300 SXM6 AC"],"context":32768,"disk_gb":300,"endpoint_key":"` + injectedSecret + `"}`
 	editResp := updateModelResponse("", []byte(editBody))
 	if editResp.StatusCode != http.StatusOK {

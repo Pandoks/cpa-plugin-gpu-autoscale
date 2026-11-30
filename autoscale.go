@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"strings"
@@ -21,33 +22,19 @@ func findDeployment(callbackID string, p provider, m *Model) (*deployment, error
 }
 
 func syncDeployment(m *Model, dep *deployment) {
-	id := dep.ID
-	if id == "" {
-		id = m.DeployID
-	}
-	name := dep.Name
-	if name == "" {
-		name = m.DeployName
-	}
-	gpu := dep.GPU
-	if gpu == "" {
-		gpu = m.GPU
-	}
-	endpoint := dep.Endpoint
-	if endpoint == "" {
-		endpoint = m.Endpoint
-	}
-	m.DeployID, m.DeployName, m.GPU, m.Endpoint = id, name, gpu, endpoint
-	modelStore.setDeployment(m.ID, id, name, gpu, endpoint, m.EndpointKey)
+	m.DeployID = cmp.Or(dep.ID, m.DeployID)
+	m.DeployName = cmp.Or(dep.Name, m.DeployName)
+	m.GPU = cmp.Or(dep.GPU, m.GPU)
+	m.Endpoint = cmp.Or(dep.Endpoint, m.Endpoint)
+	_ = modelStore.setDeployment(m.ID, m.DeployID, m.DeployName, m.GPU, m.Endpoint, m.EndpointKey)
 }
 
 func unlinkDeployment(m *Model) {
-	modelStore.setDeployment(m.ID, "", "", "", "", "")
+	_ = modelStore.setDeployment(m.ID, "", "", "", "", "")
 	m.DeployID, m.DeployName, m.GPU, m.Endpoint, m.EndpointKey = "", "", "", "", ""
 }
 
-// ensureRunning makes a model's deployment exist and be scaled up, returning the dashboard-facing
-// status without blocking on cold start. The already-running path takes no per-id lock.
+// Already-running models bypass the per-id lock so concurrent requests do not serialize.
 func ensureRunning(callbackID, id string) (string, error) {
 	m, ok := modelStore.get(id)
 	if !ok {
@@ -183,26 +170,27 @@ func createOn(callbackID string, p provider, m *Model, gpus []string, now int64)
 	for i, gpu := range gpus {
 		name := deploymentName(m.ID, time.Now().Add(time.Duration(i)*time.Second))
 		key := randomEndpointKey()
+
 		// Persist before create so a crash after the provider accepts can still match by name.
+		staged := cloneModel(m)
+		staged.DeployID, staged.DeployName, staged.GPU, staged.Endpoint, staged.EndpointKey = "", name, gpu, "", key
+		if err := modelStore.update(staged); err != nil {
+			return "", fmt.Errorf("persist deploy linkage: %w", err)
+		}
 		m.DeployID, m.DeployName, m.GPU, m.Endpoint, m.EndpointKey = "", name, gpu, "", key
-		modelStore.setDeployment(m.ID, "", name, gpu, "", key)
 
 		created, err := p.create(callbackID, m, gpu)
 		if err != nil {
 			hostLog("warn", fmt.Sprintf("gpu-autoscale: create %s on %s failed: %v", m.ID, gpu, err))
+			var httpErr *providerHTTPError
+			if !errors.As(err, &httpErr) {
+				return "", err
+			}
 			rejected = append(rejected, gpu+": "+err.Error())
 			continue
 		}
-		finalName := created.Name
-		if finalName == "" {
-			finalName = name
-		}
-		finalGPU := created.GPU
-		if finalGPU == "" {
-			finalGPU = gpu
-		}
-		m.DeployID, m.DeployName, m.GPU, m.Endpoint = created.ID, finalName, finalGPU, created.Endpoint
-		modelStore.setDeployment(m.ID, created.ID, finalName, finalGPU, created.Endpoint, key)
+
+		syncDeployment(m, created)
 		modelStore.markRunning(m.ID, now)
 		return dashboardStatus(created), nil
 	}
@@ -272,8 +260,7 @@ func sleepModel(callbackID, id string) error {
 	return nil
 }
 
-// deleteDeployment tears down a model's deployment through m's own provider, deleting by recorded
-// deploy id when known so list lag cannot orphan a just-created deployment.
+// Prefer the recorded deploy id so list lag cannot orphan a just-created deployment.
 func deleteDeployment(callbackID string, m *Model) error {
 	if m.DeployID == "" && m.DeployName == "" {
 		return nil
@@ -369,8 +356,8 @@ func runIdleSweep() {
 	}
 
 	for providerID, group := range byProvider {
-		p, ok := getProvider(providerID)
-		if !ok {
+		p, err := lookupProvider(providerID)
+		if err != nil {
 			continue
 		}
 		byID, err := p.status("", group)
@@ -393,7 +380,9 @@ func runIdleSweep() {
 			}
 
 			if isProvisioning(dep.Status) {
-				if runStart > 0 && now-runStart > stuckProvisionLimit {
+				if runStart == 0 {
+					modelStore.markRunning(m.ID, now)
+				} else if now-runStart > stuckProvisionLimit {
 					deleteStuck(p, m.ID, dep.ID)
 				}
 				continue
@@ -423,11 +412,11 @@ func deleteStuck(p provider, id, deployID string) {
 	unlock := modelStore.lock(id)
 	defer unlock()
 	m, ok := modelStore.get(id)
-	if !ok || m.Provider != p.id() || m.DeployID != deployID {
+	if !ok || m.Provider != p.id() || (m.DeployID != "" && m.DeployID != deployID) {
 		return
 	}
 	dep, err := findDeployment("", p, m)
-	if err != nil || dep == nil || dep.Status == "running" || dep.stopped() {
+	if err != nil || dep == nil || dep.ID != deployID || dep.Status == "running" || dep.stopped() {
 		return
 	}
 	if err := p.remove("", m, deployID); err == nil {

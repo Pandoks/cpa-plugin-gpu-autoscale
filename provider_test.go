@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -20,12 +22,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
-// testHTTPDo is the shared test HTTP function (real net/http against an httptest.Server) matching
-// the httpDoFunc signature providers carry, reusable by provider test files.
 func testHTTPDo(ctx context.Context, _, method, rawURL string, headers map[string][]string, body []byte) (*pluginapi.HTTPResponse, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	req, err := http.NewRequestWithContext(ctx, method, rawURL, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
@@ -52,20 +49,20 @@ func testHTTPDo(ctx context.Context, _, method, rawURL string, headers map[strin
 }
 
 func snapshotCredentials() (string, map[string]string) {
-	credMu.RLock()
-	defer credMu.RUnlock()
-	cp := make(map[string]string, len(credVals))
-	for k, v := range credVals {
-		cp[k] = v
+	credentialsMu.RLock()
+	defer credentialsMu.RUnlock()
+	copied := make(map[string]string, len(credentials))
+	for k, v := range credentials {
+		copied[k] = v
 	}
-	return credDir, cp
+	return credentialsDir, copied
 }
 
-func restoreCredentials(dir string, vals map[string]string) {
-	credMu.Lock()
-	credDir = dir
-	credVals = vals
-	credMu.Unlock()
+func restoreCredentials(dir string, saved map[string]string) {
+	credentialsMu.Lock()
+	credentialsDir = dir
+	credentials = saved
+	credentialsMu.Unlock()
 }
 
 func snapshotProviders() (map[string]provider, []string) {
@@ -86,31 +83,36 @@ func restoreProviders(byID map[string]provider, order []string) {
 }
 
 type fakeProvider struct {
-	pid        string
-	plabel     string
-	pcoldStart string
+	providerID    string
+	providerLabel string
+	coldStartText string
 
-	mu          sync.Mutex
-	depByModel  map[string]*deployment
-	catalog     []gpuOption
-	createFn    func(m *Model, gpu string) (*deployment, error)
-	startFn     func(m *Model, dep *deployment) error
-	stopFn      func(m *Model, dep *deployment) error
-	removeFn    func(m *Model, deployID string) error
-	starts      int
-	stops       int
-	removes     []string
-	creates     []string
-	lastCreated *Model
+	mu         sync.Mutex
+	depByModel map[string]*deployment
+	catalog    []gpuOption
+	statusFn   func(models []*Model) (map[string]*deployment, error)
+	createFn   func(m *Model, gpu string) (*deployment, error)
+	startFn    func(m *Model, dep *deployment) error
+	removeFn   func(m *Model, deployID string) error
+	starts     int
+	stopped    []string
+	removes    []string
+	creates    []string
 }
 
-func (f *fakeProvider) id() string                          { return f.pid }
-func (f *fakeProvider) label() string                       { return f.plabel }
-func (f *fakeProvider) coldStart() string                   { return f.pcoldStart }
+func (f *fakeProvider) id() string                          { return f.providerID }
+func (f *fakeProvider) label() string                       { return f.providerLabel }
+func (f *fakeProvider) coldStart() string                   { return f.coldStartText }
 func (f *fakeProvider) validateCredential(raw string) error { return validateBearerKey(raw) }
 func (f *fakeProvider) resetCache()                         {}
 
 func (f *fakeProvider) status(_ string, models []*Model) (map[string]*deployment, error) {
+	f.mu.Lock()
+	fn := f.statusFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(models)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	out := map[string]*deployment{}
@@ -125,16 +127,15 @@ func (f *fakeProvider) status(_ string, models []*Model) (map[string]*deployment
 
 func (f *fakeProvider) create(_ string, m *Model, gpu string) (*deployment, error) {
 	f.mu.Lock()
-	cp := *m
-	f.lastCreated = &cp
 	f.creates = append(f.creates, gpu)
+	count := len(f.creates)
 	fn := f.createFn
 	f.mu.Unlock()
 	if fn != nil {
 		return fn(m, gpu)
 	}
 	dep := &deployment{
-		ID:       "dep-" + fmt.Sprintf("%d", len(f.creates)),
+		ID:       fmt.Sprintf("dep-%d", count),
 		Name:     m.DeployName,
 		Status:   "deploying",
 		Endpoint: "https://fake.example",
@@ -167,12 +168,11 @@ func (f *fakeProvider) start(_ string, m *Model, dep *deployment) error {
 
 func (f *fakeProvider) stop(_ string, m *Model, dep *deployment) error {
 	f.mu.Lock()
-	f.stops++
-	fn := f.stopFn
-	f.mu.Unlock()
-	if fn != nil {
-		return fn(m, dep)
+	f.stopped = append(f.stopped, dep.ID)
+	if cur := f.depByModel[m.ID]; cur != nil {
+		cur.Status = "stopped"
 	}
+	f.mu.Unlock()
 	return nil
 }
 
@@ -180,13 +180,15 @@ func (f *fakeProvider) remove(_ string, m *Model, deployID string) error {
 	f.mu.Lock()
 	f.removes = append(f.removes, deployID)
 	fn := f.removeFn
-	if f.depByModel != nil {
-		delete(f.depByModel, m.ID)
-	}
 	f.mu.Unlock()
 	if fn != nil {
 		return fn(m, deployID)
 	}
+	f.mu.Lock()
+	if f.depByModel != nil {
+		delete(f.depByModel, m.ID)
+	}
+	f.mu.Unlock()
 	return nil
 }
 
@@ -202,12 +204,12 @@ func (f *fakeProvider) upstream(m *Model, anthropic bool) (string, map[string][]
 
 func TestAutoscaleTransitions(t *testing.T) {
 	origStore := modelStore
-	origProvs, origOrder := snapshotProviders()
-	origDir, origCreds := snapshotCredentials()
+	origProviders, origOrder := snapshotProviders()
+	origDir, origCredentials := snapshotCredentials()
 	t.Cleanup(func() {
 		modelStore = origStore
-		restoreProviders(origProvs, origOrder)
-		restoreCredentials(origDir, origCreds)
+		restoreProviders(origProviders, origOrder)
+		restoreCredentials(origDir, origCredentials)
 	})
 
 	setup := func(t *testing.T, fp *fakeProvider, m *Model) *store {
@@ -227,9 +229,9 @@ func TestAutoscaleTransitions(t *testing.T) {
 		var diskBeforeCreate []*Model
 		var s *store
 		fp := &fakeProvider{
-			pid:        "fake-cloud",
-			plabel:     "FakeCloud",
-			pcoldStart: "~3 min",
+			providerID:    "fake-cloud",
+			providerLabel: "FakeCloud",
+			coldStartText: "~3 min",
 			catalog: []gpuOption{
 				{Name: "2xB200", USDPerHour: 18.0, Available: true},
 				{Name: "1xB300", USDPerHour: 10.5, Available: true},
@@ -257,21 +259,17 @@ func TestAutoscaleTransitions(t *testing.T) {
 		if err != nil || status != "deploying" {
 			t.Fatalf("ensureRunning=(%q,%v) want (deploying,nil)", status, err)
 		}
-		// Picked cheapest GPU first.
 		if len(fp.creates) != 1 || fp.creates[0] != "1xB300" {
 			t.Fatalf("creates=%v want [1xB300]", fp.creates)
 		}
-		// Persisted before create was called.
 		if len(diskBeforeCreate) != 1 || diskBeforeCreate[0].DeployName == "" || len(diskBeforeCreate[0].EndpointKey) != 64 || diskBeforeCreate[0].GPU != "1xB300" || diskBeforeCreate[0].DeployID != "" {
 			t.Fatalf("pre-create state wrong: %+v", diskBeforeCreate)
 		}
-		// Post-create persisted deploy id and endpoint, keeping the same endpoint key.
 		after, _ := s.get("m1")
 		if after.DeployID != "pod-99" || after.Endpoint != "https://pod-99.fake.example" || after.EndpointKey != diskBeforeCreate[0].EndpointKey {
 			t.Fatalf("post-create model wrong: %+v", after)
 		}
 
-		// Warming-up error uses provider-specific cold-start string.
 		fp.depByModel = map[string]*deployment{"m1": {ID: "pod-99", Name: after.DeployName, Status: "initializing", GPU: "1xB300"}}
 		_, _, _, _, _, errResp := prepareUpstream(&executorRequest{ExecutorRequest: pluginapi.ExecutorRequest{Model: "m1", SourceFormat: "openai", Payload: []byte(`{"messages":[]}`)}})
 		var env pluginabi.Envelope
@@ -283,11 +281,11 @@ func TestAutoscaleTransitions(t *testing.T) {
 
 	t.Run("restart when stopped on cheapest GPU", func(t *testing.T) {
 		fp := &fakeProvider{
-			pid:        "fake-cloud",
-			plabel:     "FakeCloud",
-			pcoldStart: "~3 min",
-			catalog:    []gpuOption{{Name: "1xB300", USDPerHour: 10.5, Available: true}},
-			depByModel: map[string]*deployment{"m1": {ID: "pod-1", Name: "m1-abc", Status: "stopped", GPU: "1xB300"}},
+			providerID:    "fake-cloud",
+			providerLabel: "FakeCloud",
+			coldStartText: "~3 min",
+			catalog:       []gpuOption{{Name: "1xB300", USDPerHour: 10.5, Available: true}},
+			depByModel:    map[string]*deployment{"m1": {ID: "pod-1", Name: "m1-abc", Status: "stopped", GPU: "1xB300"}},
 		}
 		setup(t, fp, &Model{ID: "m1", Provider: "fake-cloud", HFRepo: "O/M", GPUs: []string{"1xB300"}, Context: 32768, DiskGB: 300, DeployID: "pod-1", DeployName: "m1-abc", GPU: "1xB300"})
 
@@ -302,9 +300,9 @@ func TestAutoscaleTransitions(t *testing.T) {
 
 	t.Run("errReplace removes and recreates without marking GPU failed", func(t *testing.T) {
 		fp := &fakeProvider{
-			pid:        "fake-cloud",
-			plabel:     "FakeCloud",
-			pcoldStart: "~3 min",
+			providerID:    "fake-cloud",
+			providerLabel: "FakeCloud",
+			coldStartText: "~3 min",
 			catalog: []gpuOption{
 				{Name: "1xB300", USDPerHour: 10.5, Available: true},
 				{Name: "2xB200", USDPerHour: 18.0, Available: true},
@@ -331,11 +329,157 @@ func TestAutoscaleTransitions(t *testing.T) {
 		}
 	})
 
+	t.Run("non-errReplace start failure marks GPU failed and moves to next GPU", func(t *testing.T) {
+		fp := &fakeProvider{
+			providerID:    "fake-cloud",
+			providerLabel: "FakeCloud",
+			coldStartText: "~3 min",
+			catalog: []gpuOption{
+				{Name: "1xB300", USDPerHour: 10.5, Available: true},
+				{Name: "2xB200", USDPerHour: 18.0, Available: true},
+			},
+			depByModel: map[string]*deployment{"m1": {ID: "pod-old", Name: "m1-old", Status: "stopped", GPU: "1xB300"}},
+			startFn: func(*Model, *deployment) error {
+				return providerError("fake-cloud", http.StatusServiceUnavailable, []byte("no capacity"))
+			},
+		}
+		s := setup(t, fp, &Model{ID: "m1", Provider: "fake-cloud", HFRepo: "O/M", GPUs: []string{"1xB300", "2xB200"}, Context: 32768, DiskGB: 300, DeployID: "pod-old", DeployName: "m1-old", GPU: "1xB300"})
+
+		status, err := ensureRunning("", "m1")
+		if err != nil || status != "deploying" {
+			t.Fatalf("ensureRunning=(%q,%v) want (deploying,nil)", status, err)
+		}
+		if !slices.Equal(fp.removes, []string{"pod-old"}) {
+			t.Errorf("removes=%v want [pod-old]", fp.removes)
+		}
+		if !slices.Equal(fp.creates, []string{"2xB200"}) {
+			t.Errorf("creates=%v want [2xB200]", fp.creates)
+		}
+		if !s.recentlyFailed("m1", time.Now().Unix())["1xB300"] {
+			t.Error("failed GPU should be marked recently failed")
+		}
+	})
+
+	t.Run("non-errReplace start failure keeps stopped deployment when no GPU remains", func(t *testing.T) {
+		fp := &fakeProvider{
+			providerID:    "fake-cloud",
+			providerLabel: "FakeCloud",
+			coldStartText: "~3 min",
+			catalog:       []gpuOption{{Name: "1xB300", USDPerHour: 10.5, Available: true}},
+			depByModel:    map[string]*deployment{"m1": {ID: "pod-old", Name: "m1-old", Status: "stopped", GPU: "1xB300"}},
+			startFn: func(*Model, *deployment) error {
+				return providerError("fake-cloud", http.StatusServiceUnavailable, []byte("no capacity"))
+			},
+		}
+		s := setup(t, fp, &Model{ID: "m1", Provider: "fake-cloud", HFRepo: "O/M", GPUs: []string{"1xB300"}, Context: 32768, DiskGB: 300, DeployID: "pod-old", DeployName: "m1-old", GPU: "1xB300"})
+
+		_, err := ensureRunning("", "m1")
+		if !errors.Is(err, errNoGPU) {
+			t.Fatalf("ensureRunning err=%v want errNoGPU", err)
+		}
+		if len(fp.removes) != 0 || len(fp.creates) != 0 {
+			t.Errorf("expected stopped deployment kept: removes=%v creates=%v", fp.removes, fp.creates)
+		}
+		if !s.recentlyFailed("m1", time.Now().Unix())["1xB300"] {
+			t.Error("failed GPU should be marked recently failed")
+		}
+	})
+
+	t.Run("async start failure marks GPU failed and replaces onto next GPU", func(t *testing.T) {
+		now := time.Now().Unix()
+		fp := &fakeProvider{
+			providerID:    "fake-cloud",
+			providerLabel: "FakeCloud",
+			coldStartText: "~3 min",
+			catalog: []gpuOption{
+				{Name: "1xB300", USDPerHour: 10.5, Available: true},
+				{Name: "2xB200", USDPerHour: 18.0, Available: true},
+			},
+			depByModel: map[string]*deployment{
+				"m1": {ID: "pod-old", Name: "m1-old", Status: "stopped", FailReason: "no capacity", UpdatedAt: now, GPU: "1xB300"},
+			},
+		}
+		s := setup(t, fp, &Model{ID: "m1", Provider: "fake-cloud", HFRepo: "O/M", GPUs: []string{"1xB300", "2xB200"}, Context: 32768, DiskGB: 300, DeployID: "pod-old", DeployName: "m1-old", GPU: "1xB300"})
+		s.markRunning("m1", now-30)
+
+		status, err := ensureRunning("", "m1")
+		if err != nil || status != "deploying" {
+			t.Fatalf("ensureRunning=(%q,%v) want (deploying,nil)", status, err)
+		}
+		if fp.starts != 0 {
+			t.Errorf("starts=%d want 0 after async start failure", fp.starts)
+		}
+		if !slices.Equal(fp.removes, []string{"pod-old"}) || !slices.Equal(fp.creates, []string{"2xB200"}) {
+			t.Errorf("removes=%v creates=%v want [pod-old]/[2xB200]", fp.removes, fp.creates)
+		}
+		if !s.recentlyFailed("m1", time.Now().Unix())["1xB300"] {
+			t.Error("async-failed GPU should be marked recently failed")
+		}
+	})
+
+	t.Run("stopped deployment on pricier GPU is replaced onto cheaper available GPU", func(t *testing.T) {
+		fp := &fakeProvider{
+			providerID:    "fake-cloud",
+			providerLabel: "FakeCloud",
+			coldStartText: "~3 min",
+			catalog: []gpuOption{
+				{Name: "1xB300", USDPerHour: 10.5, Available: true},
+				{Name: "2xB200", USDPerHour: 18.0, Available: true},
+			},
+			depByModel: map[string]*deployment{"m1": {ID: "pod-pricy", Name: "m1-pricy", Status: "stopped", GPU: "2xB200"}},
+		}
+		setup(t, fp, &Model{ID: "m1", Provider: "fake-cloud", HFRepo: "O/M", GPUs: []string{"1xB300", "2xB200"}, Context: 32768, DiskGB: 300, DeployID: "pod-pricy", DeployName: "m1-pricy", GPU: "2xB200"})
+
+		status, err := ensureRunning("", "m1")
+		if err != nil || status != "deploying" {
+			t.Fatalf("ensureRunning=(%q,%v) want (deploying,nil)", status, err)
+		}
+		if fp.starts != 0 {
+			t.Errorf("starts=%d want 0 when cheaper GPU is available", fp.starts)
+		}
+		if !slices.Equal(fp.removes, []string{"pod-pricy"}) || !slices.Equal(fp.creates, []string{"1xB300"}) {
+			t.Errorf("removes=%v creates=%v want [pod-pricy]/[1xB300]", fp.removes, fp.creates)
+		}
+	})
+
+	t.Run("createOn unlinks when every GPU fails with HTTP error", func(t *testing.T) {
+		fp := &fakeProvider{
+			providerID:    "fake-cloud",
+			providerLabel: "FakeCloud",
+			coldStartText: "~3 min",
+			catalog: []gpuOption{
+				{Name: "1xB300", USDPerHour: 10.5, Available: true},
+				{Name: "2xB200", USDPerHour: 18.0, Available: true},
+			},
+			createFn: func(_ *Model, gpu string) (*deployment, error) {
+				return nil, providerError("fake-cloud", http.StatusServiceUnavailable, []byte("out of "+gpu))
+			},
+		}
+		s := setup(t, fp, &Model{ID: "m1", Provider: "fake-cloud", HFRepo: "O/M", GPUs: []string{"1xB300", "2xB200"}, Context: 32768, DiskGB: 300})
+
+		if _, err := ensureRunning("", "m1"); err == nil {
+			t.Fatal("expected error when every GPU fails")
+		}
+		if !slices.Equal(fp.creates, []string{"1xB300", "2xB200"}) {
+			t.Errorf("creates=%v want [1xB300 2xB200]", fp.creates)
+		}
+		stored, _ := s.get("m1")
+		if stored.DeployID != "" || stored.DeployName != "" || stored.GPU != "" || stored.Endpoint != "" || stored.EndpointKey != "" {
+			t.Fatalf("model linkage not cleared after all creates rejected: %+v", stored)
+		}
+		reloaded := newTestStore(t)
+		reloaded.load(s.path)
+		diskModel, _ := reloaded.get("m1")
+		if diskModel.DeployName != "" || diskModel.GPU != "" || diskModel.EndpointKey != "" {
+			t.Fatalf("disk linkage not cleared after all creates rejected: %+v", diskModel)
+		}
+	})
+
 	t.Run("failed deployment marks GPU failed and moves to next GPU", func(t *testing.T) {
 		fp := &fakeProvider{
-			pid:        "fake-cloud",
-			plabel:     "FakeCloud",
-			pcoldStart: "~3 min",
+			providerID:    "fake-cloud",
+			providerLabel: "FakeCloud",
+			coldStartText: "~3 min",
 			catalog: []gpuOption{
 				{Name: "1xB300", USDPerHour: 10.5, Available: true},
 				{Name: "2xB200", USDPerHour: 18.0, Available: true},
@@ -359,22 +503,39 @@ func TestAutoscaleTransitions(t *testing.T) {
 		}
 	})
 
-	t.Run("changing provider deletes old deployment via old provider", func(t *testing.T) {
-		oldProv := &fakeProvider{pid: "fake-old", plabel: "FakeOld", pcoldStart: "~1 min"}
-		newProv := &fakeProvider{pid: "fake-new", plabel: "FakeNew", pcoldStart: "~2 min"}
-		registerProvider(newProv)
-		setup(t, oldProv, &Model{ID: "m1", Provider: "fake-old", HFRepo: "O/M", GPUs: []string{"1xB300"}, Context: 32768, DiskGB: 300, DeployID: "old-dep-1", DeployName: "m1-old", GPU: "1xB300"})
+	t.Run("changing provider deletes old deployment via old provider and clears linkage", func(t *testing.T) {
+		oldProvider := &fakeProvider{providerID: "fake-old", providerLabel: "FakeOld", coldStartText: "~1 min"}
+		newProvider := &fakeProvider{providerID: "fake-new", providerLabel: "FakeNew", coldStartText: "~2 min"}
+		registerProvider(newProvider)
+		s := setup(t, oldProvider, &Model{
+			ID: "m1", Provider: "fake-old", HFRepo: "O/M", GPUs: []string{"1xB300"}, Context: 32768, DiskGB: 300,
+			DeployID: "old-dep-1", DeployName: "m1-old", GPU: "1xB300",
+			Endpoint: "https://old.fake.example", EndpointKey: "old-secret-endpoint-key",
+		})
 
 		editBody := `{"id":"m1","provider":"fake-new","hf_repo":"O/M","gpus":["1xB300"],"context":32768,"disk_gb":300}`
 		resp := updateModelResponse("", []byte(editBody))
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("update failed: %d %s", resp.StatusCode, resp.Body)
 		}
-		if len(oldProv.removes) != 1 || oldProv.removes[0] != "old-dep-1" {
-			t.Errorf("old provider removes=%v want [old-dep-1]", oldProv.removes)
+		if strings.Contains(string(resp.Body), "old-secret-endpoint-key") || strings.Contains(string(resp.Body), "endpoint_key") {
+			t.Fatalf("update response leaked endpoint_key: %s", resp.Body)
 		}
-		if len(newProv.removes) != 0 {
-			t.Errorf("new provider should not be called for delete: %v", newProv.removes)
+		var out struct {
+			Redeployed bool `json:"redeployed"`
+		}
+		if err := json.Unmarshal(resp.Body, &out); err != nil || !out.Redeployed {
+			t.Fatalf("expected redeployed=true, got %s", resp.Body)
+		}
+		if len(oldProvider.removes) != 1 || oldProvider.removes[0] != "old-dep-1" {
+			t.Errorf("old provider removes=%v want [old-dep-1]", oldProvider.removes)
+		}
+		if len(newProvider.removes) != 0 {
+			t.Errorf("new provider should not be called for delete: %v", newProvider.removes)
+		}
+		stored, _ := s.get("m1")
+		if stored.Provider != "fake-new" || stored.DeployID != "" || stored.DeployName != "" || stored.GPU != "" || stored.Endpoint != "" || stored.EndpointKey != "" {
+			t.Fatalf("linkage not cleared after provider change: %+v", stored)
 		}
 	})
 }
@@ -398,8 +559,8 @@ func TestBuildRuntimeVLLMAndSGLang(t *testing.T) {
 		EndpointKey:       "tok-vllm",
 	}
 	vllm := buildRuntime(vllmModel, 2, "/workspace/.cache")
-	if vllm.Image != defaultVLLMImage {
-		t.Errorf("vllm image=%q want %q", vllm.Image, defaultVLLMImage)
+	if vllm.Image != "vllm/vllm-openai:v0.34.0" {
+		t.Errorf("vllm image=%q want vllm/vllm-openai:v0.34.0", vllm.Image)
 	}
 	if !slices.Equal(vllm.Entrypoint, []string{"vllm", "serve"}) {
 		t.Errorf("vllm entrypoint=%v", vllm.Entrypoint)
@@ -428,15 +589,11 @@ func TestBuildRuntimeVLLMAndSGLang(t *testing.T) {
 	if !slices.Equal(vllm.Args, wantVLLMArgs) {
 		t.Errorf("vllm args:\ngot:  %q\nwant: %q", vllm.Args, wantVLLMArgs)
 	}
-	if slices.Contains(vllm.Args, "--kv-cache-dtype") {
-		t.Error("vllm should not set a default --kv-cache-dtype")
-	}
 
 	sglangModel := &Model{
 		ID:              "red-snow",
 		Provider:        providerNebius,
 		Runtime:         runtimeSGLang,
-		Image:           "lmsysorg/sglang:v0.5.20-cu130",
 		HFRepo:          "Pandoks/RED-SNOW-5.3-Flash-NVFP4-noloop",
 		Revision:        "c79c32",
 		Context:         1048576,
@@ -449,8 +606,8 @@ func TestBuildRuntimeVLLMAndSGLang(t *testing.T) {
 		EndpointKey:     "tok-sglang",
 	}
 	sglang := buildRuntime(sglangModel, 1, "/mnt/cache")
-	if sglang.Image != "lmsysorg/sglang:v0.5.20-cu130" {
-		t.Errorf("sglang image override=%q", sglang.Image)
+	if sglang.Image != "lmsysorg/sglang:v0.5.23-cu130" {
+		t.Errorf("sglang default image=%q want lmsysorg/sglang:v0.5.23-cu130", sglang.Image)
 	}
 	if !slices.Equal(sglang.Entrypoint, []string{"python3", "-m", "sglang.launch_server"}) {
 		t.Errorf("sglang entrypoint=%v", sglang.Entrypoint)
@@ -477,21 +634,24 @@ func TestBuildRuntimeVLLMAndSGLang(t *testing.T) {
 	if !slices.Equal(sglang.Args, wantSGLangArgs) {
 		t.Errorf("sglang args:\ngot:  %q\nwant: %q", sglang.Args, wantSGLangArgs)
 	}
-	for _, forbidden := range []string{"--enable-auto-tool-choice", "--override-generation-config", "--speculative-config", "--kv-cache-dtype"} {
-		if slices.Contains(sglang.Args, forbidden) {
-			t.Errorf("sglang args must not contain %s", forbidden)
-		}
+
+	minimal := buildRuntime(&Model{ID: "min", HFRepo: "O/M", Image: "custom/vllm:1"}, 0, "")
+	if minimal.Image != "custom/vllm:1" || !slices.Equal(minimal.Entrypoint, []string{"vllm", "serve"}) || minimal.Env != nil {
+		t.Errorf("minimal runtime wrong: %+v", minimal)
+	}
+	wantMinimalArgs := []string{"O/M", "--host", "0.0.0.0", "--port", "8000", "--served-model-name", "min"}
+	if !slices.Equal(minimal.Args, wantMinimalArgs) {
+		t.Errorf("minimal args=%q want %q", minimal.Args, wantMinimalArgs)
 	}
 
-	// Self-hosted upstream uses endpoint + /v1/chat/completions or /v1/messages, Bearer endpoint_key, and model ID.
 	sglangModel.Endpoint = "https://pod-1-8000.proxy.runpod.net/"
-	uOAI, hOAI, mOAI := selfHostedUpstream(sglangModel, false)
-	if uOAI != "https://pod-1-8000.proxy.runpod.net/v1/chat/completions" || mOAI != "red-snow" || hOAI["Authorization"][0] != "Bearer tok-sglang" {
-		t.Errorf("self-hosted openai upstream=(%q,%v,%q)", uOAI, hOAI, mOAI)
+	openaiURL, openaiHeaders, openaiModel := selfHostedUpstream(sglangModel, false)
+	if openaiURL != "https://pod-1-8000.proxy.runpod.net/v1/chat/completions" || openaiModel != "red-snow" || openaiHeaders["Authorization"][0] != "Bearer tok-sglang" {
+		t.Errorf("self-hosted openai upstream=(%q,%v,%q)", openaiURL, openaiHeaders, openaiModel)
 	}
-	uAnth, hAnth, mAnth := selfHostedUpstream(sglangModel, true)
-	if uAnth != "https://pod-1-8000.proxy.runpod.net/v1/messages" || mAnth != "red-snow" || hAnth["Authorization"][0] != "Bearer tok-sglang" || hAnth["anthropic-version"][0] != "2023-06-01" {
-		t.Errorf("self-hosted anthropic upstream=(%q,%v,%q)", uAnth, hAnth, mAnth)
+	anthropicURL, anthropicHeaders, anthropicModel := selfHostedUpstream(sglangModel, true)
+	if anthropicURL != "https://pod-1-8000.proxy.runpod.net/v1/messages" || anthropicModel != "red-snow" || anthropicHeaders["Authorization"][0] != "Bearer tok-sglang" || anthropicHeaders["anthropic-version"][0] != "2023-06-01" {
+		t.Errorf("self-hosted anthropic upstream=(%q,%v,%q)", anthropicURL, anthropicHeaders, anthropicModel)
 	}
 }
 
@@ -531,7 +691,6 @@ func TestProbeReadyAndCache(t *testing.T) {
 	hang.Store(false)
 	status.Store(http.StatusOK)
 	var cache readinessCache
-	cache.ttl = 5 * time.Second
 	before := hits.Load()
 	if !cache.check(testHTTPDo, "", "dep-1", srv.URL, "secret-tok") {
 		t.Fatal("200 should be ready")
@@ -543,7 +702,16 @@ func TestProbeReadyAndCache(t *testing.T) {
 		t.Errorf("cache made %d probes, want 1", got)
 	}
 
-	// Dropping cache forces a fresh probe.
+	cache.mu.Lock()
+	cache.readyAt["dep-1"] = time.Now().Add(-readinessCacheTTL - time.Second)
+	cache.mu.Unlock()
+	if !cache.check(testHTTPDo, "", "dep-1", srv.URL, "secret-tok") {
+		t.Fatal("expired cache re-probe should succeed on 200")
+	}
+	if got := hits.Load() - before; got != 2 {
+		t.Errorf("expired cache made %d total probes, want 2", got)
+	}
+
 	status.Store(http.StatusServiceUnavailable)
 	cache.drop("dep-1")
 	if cache.check(testHTTPDo, "", "dep-1", srv.URL, "secret-tok") {
@@ -552,8 +720,12 @@ func TestProbeReadyAndCache(t *testing.T) {
 }
 
 func TestDeepInfraProviderHTTP(t *testing.T) {
-	origDir, origCreds := snapshotCredentials()
-	t.Cleanup(func() { restoreCredentials(origDir, origCreds) })
+	origProviders, origOrder := snapshotProviders()
+	origDir, origCredentials := snapshotCredentials()
+	t.Cleanup(func() {
+		restoreProviders(origProviders, origOrder)
+		restoreCredentials(origDir, origCredentials)
+	})
 
 	var (
 		mu             sync.Mutex
@@ -561,6 +733,12 @@ func TestDeepInfraProviderHTTP(t *testing.T) {
 		lastCreateBody map[string]any
 		requests       []string
 		failNext       int
+		listEntries    = []map[string]any{
+			{"deploy_id": "dep-1", "model_name": "Pandoks/flash-1", "status": "running", "updated_at": "2026-11-06T19:56:00Z"},
+			{"deploy_id": "dep-deleting", "model_name": "Pandoks/deleting-1", "status": "deleting"},
+			{"deploy_id": "dep-deleted", "model_name": "Pandoks/deleted-1", "status": "deleted"},
+			{"deploy_id": "dep-foreign", "model_name": "other/flash", "status": "running"},
+		}
 	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
@@ -582,11 +760,10 @@ func TestDeepInfraProviderHTTP(t *testing.T) {
 
 		switch {
 		case r.Method == "GET" && r.URL.Path == "/deploy/list":
-			_ = json.NewEncoder(w).Encode([]map[string]any{
-				{"deploy_id": "dep-1", "model_name": "Pandoks/flash-1", "status": "running", "updated_at": "2026-11-06T19:56:00Z"},
-				{"deploy_id": "dep-gone", "model_name": "Pandoks/gone-1", "status": "deleting"},
-				{"deploy_id": "dep-foreign", "model_name": "other/flash", "status": "running"},
-			})
+			mu.Lock()
+			entries := slices.Clone(listEntries)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(entries)
 		case r.Method == "POST" && r.URL.Path == "/deploy/llm":
 			var body map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&body)
@@ -616,17 +793,21 @@ func TestDeepInfraProviderHTTP(t *testing.T) {
 				},
 			})
 		default:
-			w.WriteHeader(http.StatusNotFound)
+			t.Errorf("unexpected DeepInfra request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusInternalServerError)
 		}
 	}))
 	defer srv.Close()
 
 	p := &deepInfraProvider{baseURL: srv.URL, do: testHTTPDo}
+	registerProvider(p)
 
-	// Missing credential makes zero HTTP calls and returns the exact missing-key message.
 	restoreCredentials(t.TempDir(), map[string]string{})
 	if _, err := p.status("", []*Model{{ID: "flash", DeployID: "dep-1"}}); err == nil || err.Error() != "DeepInfra API key not configured" {
 		t.Fatalf("missing-key status err=%v", err)
+	}
+	if deps, err := p.status("", []*Model{{ID: "unprovisioned"}}); err != nil || len(deps) != 0 {
+		t.Fatalf("unprovisioned status with no key=(%v,%v) want empty,nil", deps, err)
 	}
 	if _, err := p.gpus("", nil, true); err == nil || err.Error() != "DeepInfra API key not configured" {
 		t.Fatalf("missing-key gpus err=%v", err)
@@ -637,27 +818,29 @@ func TestDeepInfraProviderHTTP(t *testing.T) {
 
 	restoreCredentials(t.TempDir(), map[string]string{providerDeepInfra: "di-test-key"})
 
-	// Status matches exact deploy id/name, ignores deleting and foreign suffix.
 	deps, err := p.status("", []*Model{
-		{ID: "flash", DeployID: "dep-1", DeployName: "Pandoks/flash-1"},
+		{ID: "by-id", DeployID: "dep-1", DeployName: "Pandoks/flash-1"},
 		{ID: "by-name", DeployName: "Pandoks/flash-1"},
-		{ID: "gone", DeployID: "dep-gone"},
-		{ID: "unprovisioned"},
+		{ID: "deleting", DeployID: "dep-deleting"},
+		{ID: "deleted", DeployID: "dep-deleted"},
+		{ID: "flash"},
+		{ID: "stale-flash", DeployID: "stale-id", DeployName: "Pandoks/flash"},
 	})
 	if err != nil {
 		t.Fatalf("status: %v", err)
 	}
-	if deps["flash"] == nil || deps["flash"].ID != "dep-1" || deps["flash"].Status != "running" {
-		t.Errorf("flash dep=%+v", deps["flash"])
+	if deps["by-id"] == nil || deps["by-id"].ID != "dep-1" || deps["by-id"].Status != "running" {
+		t.Errorf("by-id dep=%+v", deps["by-id"])
 	}
 	if deps["by-name"] == nil || deps["by-name"].ID != "dep-1" {
 		t.Errorf("by-name dep=%+v", deps["by-name"])
 	}
-	if deps["gone"] != nil || deps["unprovisioned"] != nil {
-		t.Errorf("gone/unprovisioned should not match: %+v", deps)
+	for _, absent := range []string{"deleting", "deleted", "flash", "stale-flash"} {
+		if deps[absent] != nil {
+			t.Errorf("%s should not match: %+v", absent, deps[absent])
+		}
 	}
 
-	// Create payload includes extra_args and returns normalized deployment.
 	m := &Model{
 		ID: "flash", Provider: providerDeepInfra, HFRepo: "O/M", Context: 32768,
 		MaxBatchSize: 64, DeployName: "flash-xyz", ExtraArgs: []string{"--enable-prefix-caching"},
@@ -666,14 +849,40 @@ func TestDeepInfraProviderHTTP(t *testing.T) {
 	if err != nil || created.ID != "dep-new" || created.Name != "Pandoks/flash-xyz" || created.Status != "deploying" {
 		t.Fatalf("create=(%+v,%v)", created, err)
 	}
-	if lastCreateBody["model_name"] != "flash-xyz" || lastCreateBody["gpu"] != "H200-141GB" {
+	if lastCreateBody["model_name"] != "flash-xyz" || lastCreateBody["gpu"] != "H200-141GB" || lastCreateBody["max_batch_size"] != float64(64) {
 		t.Errorf("create body=%+v", lastCreateBody)
 	}
-	if ea, _ := lastCreateBody["extra_args"].([]any); len(ea) != 1 || ea[0] != "--enable-prefix-caching" {
+	if standardArgs, _ := lastCreateBody["standard_args"].(map[string]any); standardArgs["kv_cache_dtype"] != "fp8" {
+		t.Errorf("create standard_args=%+v", lastCreateBody["standard_args"])
+	}
+	if settings, _ := lastCreateBody["settings"].(map[string]any); settings["min_instances"] != float64(1) || settings["max_instances"] != float64(1) {
+		t.Errorf("create settings=%+v", lastCreateBody["settings"])
+	}
+	if extraArgs, _ := lastCreateBody["extra_args"].([]any); len(extraArgs) != 1 || extraArgs[0] != "--enable-prefix-caching" {
 		t.Errorf("create extra_args=%v", lastCreateBody["extra_args"])
 	}
 
-	// Start, stop, remove (including 404 = already gone success).
+	mu.Lock()
+	listEntries = append(listEntries, map[string]any{"deploy_id": "dep-adopted", "model_name": "Pandoks/adopt-xyz", "status": "deploying"})
+	failNext = http.StatusConflict
+	mu.Unlock()
+	adoptedModel := &Model{ID: "adopt", Provider: providerDeepInfra, HFRepo: "O/M", Context: 32768, MaxBatchSize: 64, DeployName: "adopt-xyz"}
+	adopted, err := p.create("", adoptedModel, "1xH200-141GB")
+	if err != nil || adopted.ID != "dep-adopted" {
+		t.Fatalf("non-2xx create adopt=(%+v,%v) want dep-adopted", adopted, err)
+	}
+
+	mu.Lock()
+	failNext = http.StatusConflict
+	mu.Unlock()
+	absentModel := &Model{ID: "absent", Provider: providerDeepInfra, HFRepo: "O/M", Context: 32768, MaxBatchSize: 64, DeployName: "not-in-list"}
+	if _, err := p.create("", absentModel, "1xH200-141GB"); err == nil || !strings.HasPrefix(err.Error(), "deepinfra 409: ") {
+		t.Fatalf("non-2xx create without live match err=%v want deepinfra 409", err)
+	}
+
+	mu.Lock()
+	requests = nil
+	mu.Unlock()
 	if err := p.start("", m, &deployment{ID: "dep-1"}); err != nil {
 		t.Errorf("start: %v", err)
 	}
@@ -686,8 +895,23 @@ func TestDeepInfraProviderHTTP(t *testing.T) {
 	if err := p.remove("", m, "dep-missing"); err != nil {
 		t.Errorf("remove 404 should succeed: %v", err)
 	}
+	wantLifecycle := []string{
+		"POST /deploy/dep-1/start",
+		"POST /deploy/dep-1/stop",
+		"DELETE /deploy/dep-1",
+		"DELETE /deploy/dep-missing",
+	}
+	if !slices.Equal(requests, wantLifecycle) {
+		t.Errorf("lifecycle requests=%v want %v", requests, wantLifecycle)
+	}
 
-	// GPU catalog caches when fresh=false and bypasses cache when fresh=true.
+	mu.Lock()
+	failNext = http.StatusInternalServerError
+	mu.Unlock()
+	if err := p.remove("", m, "dep-1"); err == nil || !strings.HasPrefix(err.Error(), "deepinfra 500: ") {
+		t.Errorf("remove 500 err=%v want deepinfra 500", err)
+	}
+
 	gpus, err := p.gpus("", nil, false)
 	if err != nil || len(gpus) != 2 || gpus[0].Name != "1xH200-141GB" || gpus[0].USDPerHour != 2.69 || !gpus[0].Available {
 		t.Fatalf("gpus=(%+v,%v)", gpus, err)
@@ -698,14 +922,22 @@ func TestDeepInfraProviderHTTP(t *testing.T) {
 	if gpuFetches != 1 {
 		t.Errorf("gpuFetches=%d want 1 (cached)", gpuFetches)
 	}
-	if _, err := p.gpus("", nil, true); err != nil {
+	if err := saveProviderCredential(providerDeepInfra, "di-test-key"); err != nil {
+		t.Fatalf("saveProviderCredential: %v", err)
+	}
+	if _, err := p.gpus("", nil, false); err != nil {
 		t.Fatal(err)
 	}
 	if gpuFetches != 2 {
-		t.Errorf("gpuFetches=%d want 2 (fresh)", gpuFetches)
+		t.Errorf("gpuFetches=%d want 2 after credential save reset cache", gpuFetches)
+	}
+	if _, err := p.gpus("", nil, true); err != nil {
+		t.Fatal(err)
+	}
+	if gpuFetches != 3 {
+		t.Errorf("gpuFetches=%d want 3 (fresh)", gpuFetches)
 	}
 
-	// Error format trims and caps body at 300 bytes.
 	mu.Lock()
 	failNext = http.StatusTooManyRequests
 	mu.Unlock()
@@ -714,15 +946,14 @@ func TestDeepInfraProviderHTTP(t *testing.T) {
 		t.Errorf("unexpected error format (len=%d): %v", len(err.Error()), err)
 	}
 
-	// Upstream URLs, headers, and model name.
 	m.DeployName = "Pandoks/flash-xyz"
-	uOpenAI, hOpenAI, modelOpenAI := p.upstream(m, false)
-	if uOpenAI != srv.URL+"/v1/openai/chat/completions" || modelOpenAI != "Pandoks/flash-xyz" || hOpenAI["Authorization"][0] != "Bearer di-test-key" {
-		t.Errorf("openai upstream=(%q,%v,%q)", uOpenAI, hOpenAI, modelOpenAI)
+	openaiURL, openaiHeaders, modelOpenAI := p.upstream(m, false)
+	if openaiURL != srv.URL+"/v1/openai/chat/completions" || modelOpenAI != "Pandoks/flash-xyz" || openaiHeaders["Authorization"][0] != "Bearer di-test-key" {
+		t.Errorf("openai upstream=(%q,%v,%q)", openaiURL, openaiHeaders, modelOpenAI)
 	}
-	uClaude, hClaude, modelClaude := p.upstream(m, true)
-	if uClaude != srv.URL+"/anthropic/v1/messages" || modelClaude != "Pandoks/flash-xyz" || hClaude["anthropic-version"][0] != "2023-06-01" {
-		t.Errorf("claude upstream=(%q,%v,%q)", uClaude, hClaude, modelClaude)
+	claudeURL, claudeHeaders, modelClaude := p.upstream(m, true)
+	if claudeURL != srv.URL+"/anthropic/v1/messages" || modelClaude != "Pandoks/flash-xyz" || claudeHeaders["anthropic-version"][0] != "2023-06-01" {
+		t.Errorf("claude upstream=(%q,%v,%q)", claudeURL, claudeHeaders, modelClaude)
 	}
 }
 
@@ -761,5 +992,721 @@ func TestPluginProviderIdentityAndModelOwnedBy(t *testing.T) {
 		if _, err := lookupProvider(id); err != nil {
 			t.Errorf("provider %s not registered: %v", id, err)
 		}
+	}
+}
+
+func TestDeepInfraPreCreateNameRecovery(t *testing.T) {
+	origStore := modelStore
+	origProviders, origOrder := snapshotProviders()
+	origDir, origCredentials := snapshotCredentials()
+	t.Cleanup(func() {
+		modelStore = origStore
+		restoreProviders(origProviders, origOrder)
+		restoreCredentials(origDir, origCredentials)
+	})
+
+	var (
+		mu      sync.Mutex
+		deleted []string
+		listed  = []map[string]any{
+			{"deploy_id": "dep-1", "model_name": "Pandoks/flash-tpc43r", "status": "deploying"},
+			{"deploy_id": "dep-other", "model_name": "other/flash-owned", "status": "running"},
+		}
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == "GET" && r.URL.Path == "/deploy/list":
+			mu.Lock()
+			_ = json.NewEncoder(w).Encode(listed)
+			mu.Unlock()
+		case r.Method == "POST" && r.URL.Path == "/deploy/llm":
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte("Model name 'Pandoks/flash-tpc43r' is already in use"))
+		case r.Method == "DELETE" && strings.HasPrefix(r.URL.Path, "/deploy/"):
+			mu.Lock()
+			deleted = append(deleted, strings.TrimPrefix(r.URL.Path, "/deploy/"))
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	defer server.Close()
+
+	provider := &deepInfraProvider{baseURL: server.URL, do: testHTTPDo}
+	registerProvider(provider)
+	restoreCredentials(t.TempDir(), map[string]string{providerDeepInfra: "di-key"})
+
+	bareModel := &Model{ID: "flash", Provider: providerDeepInfra, HFRepo: "O/M", GPUs: []string{"1xH200-141GB"}, Context: 32768, DeployName: "flash-tpc43r"}
+	ownerModel := &Model{ID: "owned", Provider: providerDeepInfra, HFRepo: "O/M", GPUs: []string{"1xH200-141GB"}, Context: 32768, DeployName: "Pandoks/flash-owned"}
+
+	deps, err := provider.status("", []*Model{bareModel, ownerModel})
+	if err != nil {
+		t.Fatalf("status: %v", err)
+	}
+	if deps["flash"] == nil || deps["flash"].ID != "dep-1" {
+		t.Fatalf("bare pre-create name did not match owner-prefixed listing: got %+v", deps["flash"])
+	}
+	if deps["owned"] != nil {
+		t.Fatalf("owner-prefixed saved name matched foreign owner: got %+v", deps["owned"])
+	}
+
+	adopted, err := provider.create("", bareModel, "1xH200-141GB")
+	if err != nil || adopted == nil || adopted.ID != "dep-1" {
+		t.Fatalf("create did not adopt existing deployment by bare name: (%+v, %v)", adopted, err)
+	}
+
+	s := newTestStore(t)
+	s.idLocks = map[string]*sync.Mutex{}
+	modelStore = s
+	if err := s.add(bareModel); err != nil {
+		t.Fatal(err)
+	}
+	if resp := removeModelResponse("", "flash"); resp.StatusCode != http.StatusOK {
+		t.Fatalf("remove status %d: %s", resp.StatusCode, resp.Body)
+	}
+	if !slices.Equal(deleted, []string{"dep-1"}) {
+		t.Fatalf("deleted=%v want [dep-1]", deleted)
+	}
+}
+
+func TestStateSaveFailureAndRetry(t *testing.T) {
+	origStore := modelStore
+	origProviders, origOrder := snapshotProviders()
+	t.Cleanup(func() {
+		modelStore = origStore
+		restoreProviders(origProviders, origOrder)
+	})
+
+	t.Run("pre-create save failure aborts provider create", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+
+		fp := &fakeProvider{
+			providerID:    "fake-cloud",
+			providerLabel: "FakeCloud",
+			coldStartText: "~3 min",
+			catalog:       []gpuOption{{Name: "1xB300", USDPerHour: 10.5, Available: true}},
+		}
+		registerProvider(fp)
+
+		s := newTestStore(t)
+		s.idLocks = map[string]*sync.Mutex{}
+		s.path = filepath.Join(dir, "state.json")
+		modelStore = s
+		m := &Model{ID: "m1", Provider: "fake-cloud", HFRepo: "O/M", GPUs: []string{"1xB300"}, Context: 32768, DiskGB: 300}
+		m.normalize()
+		if err := s.add(m); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := os.Chmod(dir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		_, err := ensureRunning("", "m1")
+		_ = os.Chmod(dir, 0o700)
+
+		if err == nil {
+			t.Fatal("expected ensureRunning to fail when pre-create save fails")
+		}
+		if len(fp.creates) != 0 {
+			t.Fatalf("provider.create called despite pre-create save failure: %v", fp.creates)
+		}
+		stored, _ := s.get("m1")
+		if stored.DeployName != "" || stored.GPU != "" || stored.EndpointKey != "" {
+			t.Fatalf("aborted pre-create left linkage in memory: %+v", stored)
+		}
+	})
+
+	t.Run("failed post-create linkage save is retried after disk recovers", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+
+		fp := &fakeProvider{
+			providerID:    "fake-cloud",
+			providerLabel: "FakeCloud",
+			coldStartText: "~3 min",
+			catalog:       []gpuOption{{Name: "1xB300", USDPerHour: 10.5, Available: true}},
+		}
+		fp.createFn = func(m *Model, gpu string) (*deployment, error) {
+			if err := os.Chmod(dir, 0o500); err != nil {
+				t.Fatal(err)
+			}
+			dep := &deployment{ID: "dep-1", Name: m.DeployName, Status: "running", Endpoint: "https://dep-1.example", GPU: gpu}
+			fp.depByModel = map[string]*deployment{"m1": dep}
+			return dep, nil
+		}
+		registerProvider(fp)
+
+		s := newTestStore(t)
+		s.idLocks = map[string]*sync.Mutex{}
+		s.path = filepath.Join(dir, "state.json")
+		modelStore = s
+		m := &Model{ID: "m1", Provider: "fake-cloud", HFRepo: "O/M", GPUs: []string{"1xB300"}, Context: 32768, DiskGB: 300}
+		m.normalize()
+		if err := s.add(m); err != nil {
+			t.Fatal(err)
+		}
+
+		if status, err := ensureRunning("", "m1"); err != nil || status != "running" {
+			t.Fatalf("first ensureRunning=(%q,%v)", status, err)
+		}
+
+		if err := os.Chmod(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if status, err := ensureRunning("", "m1"); err != nil || status != "running" {
+			t.Fatalf("second ensureRunning=(%q,%v)", status, err)
+		}
+
+		reloaded := newTestStore(t)
+		reloaded.load(s.path)
+		got, _ := reloaded.get("m1")
+		if got.DeployID != "dep-1" || got.Endpoint != "https://dep-1.example" {
+			t.Fatalf("reloaded linkage after disk recovery = %+v, want deploy_id=dep-1 endpoint=https://dep-1.example", got)
+		}
+	})
+}
+
+func TestLostCreateResponseKeepsLinkage(t *testing.T) {
+	origStore := modelStore
+	origProviders, origOrder := snapshotProviders()
+	t.Cleanup(func() {
+		modelStore = origStore
+		restoreProviders(origProviders, origOrder)
+	})
+
+	createdByName := map[string]*deployment{}
+	fp := &fakeProvider{
+		providerID:    "fake-cloud",
+		providerLabel: "FakeCloud",
+		coldStartText: "~3 min",
+		catalog: []gpuOption{
+			{Name: "1xB300", USDPerHour: 10.5, Available: true},
+			{Name: "2xB200", USDPerHour: 18.0, Available: true},
+		},
+	}
+	fp.createFn = func(m *Model, gpu string) (*deployment, error) {
+		dep := &deployment{ID: "dep-1", Name: m.DeployName, Status: "deploying", GPU: gpu}
+		createdByName[m.DeployName] = dep
+		return nil, context.Canceled
+	}
+	registerProvider(fp)
+
+	s := newTestStore(t)
+	s.idLocks = map[string]*sync.Mutex{}
+	modelStore = s
+	m := &Model{ID: "m1", Provider: "fake-cloud", HFRepo: "O/M", GPUs: []string{"1xB300", "2xB200"}, Context: 32768, DiskGB: 300}
+	m.normalize()
+	if err := s.add(m); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := ensureRunning("", "m1")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("ensureRunning err=%v want context.Canceled", err)
+	}
+	if len(fp.creates) != 1 || fp.creates[0] != "1xB300" {
+		t.Fatalf("creates=%v want only [1xB300] (must not try next GPU on lost response)", fp.creates)
+	}
+
+	stored, _ := s.get("m1")
+	if stored.DeployName == "" {
+		t.Fatal("DeployName was cleared after lost create response")
+	}
+
+	reloaded := newTestStore(t)
+	reloaded.load(s.path)
+	diskModel, _ := reloaded.get("m1")
+	if diskModel.DeployName != stored.DeployName {
+		t.Fatalf("disk DeployName=%q want %q", diskModel.DeployName, stored.DeployName)
+	}
+
+	fp.depByModel = map[string]*deployment{"m1": createdByName[stored.DeployName]}
+	if resp := removeModelResponse("", "m1"); resp.StatusCode != http.StatusOK {
+		t.Fatalf("remove status %d: %s", resp.StatusCode, resp.Body)
+	}
+	if !slices.Equal(fp.removes, []string{"dep-1"}) {
+		t.Fatalf("removes=%v want [dep-1]", fp.removes)
+	}
+}
+
+func TestIdleSweepAndWakeSleep(t *testing.T) {
+	origStore := modelStore
+	origConfig := getConfig()
+	origProviders, origOrder := snapshotProviders()
+	t.Cleanup(func() {
+		modelStore = origStore
+		configMu.Lock()
+		configCache = origConfig
+		configMu.Unlock()
+		restoreProviders(origProviders, origOrder)
+	})
+
+	applyConfigYAML([]byte("idle-minutes: 30\n"))
+
+	t.Run("multi-provider sweep stops idle, adopts running orphan, and deletes stuck provisioning", func(t *testing.T) {
+		now := time.Now().Unix()
+		providerA := &fakeProvider{
+			providerID:    "fake-a",
+			providerLabel: "FakeA",
+			coldStartText: "~2 min",
+			depByModel: map[string]*deployment{
+				"idle-a":   {ID: "dep-idle-a", Name: "idle-a-1", Status: "running", GPU: "1xB300"},
+				"active-a": {ID: "dep-active-a", Name: "active-a-1", Status: "running", GPU: "1xB300"},
+			},
+		}
+		providerB := &fakeProvider{
+			providerID:    "fake-b",
+			providerLabel: "FakeB",
+			coldStartText: "~4 min",
+			depByModel: map[string]*deployment{
+				"orphan-b": {ID: "dep-orphan-b", Name: "orphan-b-1", Status: "running", GPU: "1xB300"},
+				"stuck-b":  {ID: "dep-stuck-b", Name: "stuck-b-1", Status: "initializing", GPU: "1xB300"},
+			},
+		}
+		registerProvider(providerA)
+		registerProvider(providerB)
+
+		s := newTestStore(t)
+		s.idLocks = map[string]*sync.Mutex{}
+		modelStore = s
+		for _, m := range []*Model{
+			{ID: "idle-a", Provider: "fake-a", HFRepo: "O/M", GPUs: []string{"1xB300"}, Context: 32768, DiskGB: 300, DeployID: "dep-idle-a", DeployName: "idle-a-1", GPU: "1xB300"},
+			{ID: "active-a", Provider: "fake-a", HFRepo: "O/M", GPUs: []string{"1xB300"}, Context: 32768, DiskGB: 300, DeployID: "dep-active-a", DeployName: "active-a-1", GPU: "1xB300"},
+			{ID: "orphan-b", Provider: "fake-b", HFRepo: "O/M", GPUs: []string{"1xB300"}, Context: 32768, DiskGB: 300, DeployID: "dep-orphan-b", DeployName: "orphan-b-1", GPU: "1xB300"},
+			{ID: "stuck-b", Provider: "fake-b", HFRepo: "O/M", GPUs: []string{"1xB300"}, Context: 32768, DiskGB: 300, DeployID: "dep-stuck-b", DeployName: "stuck-b-1", GPU: "1xB300"},
+		} {
+			m.normalize()
+			if err := s.add(m); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		s.markUsed("idle-a", now-3600)
+		s.markRunning("idle-a", now-4000)
+		s.markUsed("active-a", now-60)
+		s.markRunning("active-a", now-4000)
+		s.markRunning("stuck-b", now-stuckProvisionLimit-10)
+
+		runIdleSweep()
+
+		if !slices.Equal(providerA.stopped, []string{"dep-idle-a"}) {
+			t.Errorf("providerA stopped=%v want [dep-idle-a]", providerA.stopped)
+		}
+		if _, runStart := s.activity("idle-a"); runStart != 0 {
+			t.Errorf("idle-a runStart=%d want 0 after stop", runStart)
+		}
+		if _, runStart := s.activity("orphan-b"); runStart == 0 {
+			t.Error("running orphan did not have its clock started")
+		}
+		if len(providerB.stopped) != 0 {
+			t.Errorf("providerB stopped=%v want none", providerB.stopped)
+		}
+		if !slices.Equal(providerB.removes, []string{"dep-stuck-b"}) {
+			t.Errorf("providerB removes=%v want [dep-stuck-b]", providerB.removes)
+		}
+		stuckAfter, _ := s.get("stuck-b")
+		if stuckAfter.DeployID != "" || stuckAfter.DeployName != "" {
+			t.Errorf("stuck deployment not unlinked: %+v", stuckAfter)
+		}
+	})
+
+	t.Run("provisioning deployment seen after restart starts clock and is deleted after stuck limit", func(t *testing.T) {
+		fp := &fakeProvider{
+			providerID:    "fake-cloud",
+			providerLabel: "FakeCloud",
+			coldStartText: "~3 min",
+			depByModel: map[string]*deployment{
+				"m1": {ID: "dep-stuck", Name: "m1-abc", Status: "initializing", GPU: "1xB300"},
+			},
+		}
+		registerProvider(fp)
+
+		s := newTestStore(t)
+		s.idLocks = map[string]*sync.Mutex{}
+		modelStore = s
+		m := &Model{ID: "m1", Provider: "fake-cloud", HFRepo: "O/M", GPUs: []string{"1xB300"}, Context: 32768, DiskGB: 300, DeployID: "dep-stuck", DeployName: "m1-abc", GPU: "1xB300"}
+		m.normalize()
+		if err := s.add(m); err != nil {
+			t.Fatal(err)
+		}
+
+		runIdleSweep()
+		_, runStart := s.activity("m1")
+		if runStart == 0 {
+			t.Fatal("sweep did not start clock for provisioning deployment seen after restart")
+		}
+		if len(fp.removes) != 0 {
+			t.Fatalf("deleted prematurely on first sight: %v", fp.removes)
+		}
+
+		s.markRunning("m1", time.Now().Unix()-stuckProvisionLimit-10)
+		runIdleSweep()
+		if !slices.Equal(fp.removes, []string{"dep-stuck"}) {
+			t.Fatalf("stuck provisioning deployment not deleted after limit: removes=%v", fp.removes)
+		}
+		after, _ := s.get("m1")
+		if after.DeployID != "" || after.DeployName != "" {
+			t.Fatalf("stuck deployment not unlinked: %+v", after)
+		}
+	})
+
+	t.Run("failing status triggers blind stop for that provider while healthy provider sweeps normally", func(t *testing.T) {
+		now := time.Now().Unix()
+		failingProvider := &fakeProvider{
+			providerID:    "fake-fail",
+			providerLabel: "FakeFail",
+			coldStartText: "~2 min",
+			statusFn: func([]*Model) (map[string]*deployment, error) {
+				return nil, errors.New("status unavailable")
+			},
+		}
+		healthyProvider := &fakeProvider{
+			providerID:    "fake-ok",
+			providerLabel: "FakeOK",
+			coldStartText: "~2 min",
+			depByModel: map[string]*deployment{
+				"ok-idle": {ID: "dep-ok-idle", Name: "ok-idle-1", Status: "running", GPU: "1xB300"},
+			},
+		}
+		registerProvider(failingProvider)
+		registerProvider(healthyProvider)
+
+		s := newTestStore(t)
+		s.idLocks = map[string]*sync.Mutex{}
+		modelStore = s
+		for _, m := range []*Model{
+			{ID: "blind-idle", Provider: "fake-fail", HFRepo: "O/M", GPUs: []string{"1xB300"}, Context: 32768, DiskGB: 300, DeployID: "dep-blind-idle", DeployName: "bi-1", GPU: "1xB300"},
+			{ID: "blind-active", Provider: "fake-fail", HFRepo: "O/M", GPUs: []string{"1xB300"}, Context: 32768, DiskGB: 300, DeployID: "dep-blind-active", DeployName: "ba-1", GPU: "1xB300"},
+			{ID: "ok-idle", Provider: "fake-ok", HFRepo: "O/M", GPUs: []string{"1xB300"}, Context: 32768, DiskGB: 300, DeployID: "dep-ok-idle", DeployName: "oi-1", GPU: "1xB300"},
+		} {
+			m.normalize()
+			if err := s.add(m); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		s.markUsed("blind-idle", now-3600)
+		s.markRunning("blind-idle", now-4000)
+		s.markUsed("blind-active", now-60)
+		s.markRunning("blind-active", now-4000)
+		s.markUsed("ok-idle", now-3600)
+		s.markRunning("ok-idle", now-4000)
+
+		runIdleSweep()
+
+		if !slices.Equal(failingProvider.stopped, []string{"dep-blind-idle"}) {
+			t.Errorf("failing provider blind-stopped=%v want [dep-blind-idle]", failingProvider.stopped)
+		}
+		if !slices.Equal(healthyProvider.stopped, []string{"dep-ok-idle"}) {
+			t.Errorf("healthy provider stopped=%v want [dep-ok-idle]", healthyProvider.stopped)
+		}
+	})
+
+	t.Run("wakeModel and sleepModel", func(t *testing.T) {
+		fp := &fakeProvider{
+			providerID:    "fake-cloud",
+			providerLabel: "FakeCloud",
+			coldStartText: "~3 min",
+			catalog:       []gpuOption{{Name: "1xB300", USDPerHour: 10.5, Available: true}},
+		}
+		registerProvider(fp)
+
+		s := newTestStore(t)
+		s.idLocks = map[string]*sync.Mutex{}
+		modelStore = s
+		m := &Model{ID: "m1", Provider: "fake-cloud", HFRepo: "O/M", GPUs: []string{"1xB300"}, Context: 32768, DiskGB: 300}
+		m.normalize()
+		if err := s.add(m); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := wakeModel("", "m1"); err != nil {
+			t.Fatalf("wakeModel: %v", err)
+		}
+		if !slices.Equal(fp.creates, []string{"1xB300"}) {
+			t.Errorf("wakeModel creates=%v want [1xB300]", fp.creates)
+		}
+		if lastUsed, _ := s.activity("m1"); lastUsed == 0 {
+			t.Error("wakeModel did not stamp lastUsed")
+		}
+
+		fp.depByModel["m1"].Status = "running"
+		if err := sleepModel("", "m1"); err != nil {
+			t.Fatalf("sleepModel: %v", err)
+		}
+		if !slices.Equal(fp.stopped, []string{"dep-1"}) {
+			t.Errorf("sleepModel stopped=%v want [dep-1]", fp.stopped)
+		}
+		if _, runStart := s.activity("m1"); runStart != 0 {
+			t.Errorf("sleepModel runStart=%d want 0", runStart)
+		}
+
+		if err := sleepModel("", "m1"); err != nil {
+			t.Fatalf("second sleepModel on stopped deployment: %v", err)
+		}
+		if len(fp.stopped) != 1 {
+			t.Errorf("sleepModel called stop again on already stopped deployment: %v", fp.stopped)
+		}
+	})
+}
+
+func TestRemoveModelResponse(t *testing.T) {
+	origStore := modelStore
+	origProviders, origOrder := snapshotProviders()
+	t.Cleanup(func() {
+		modelStore = origStore
+		restoreProviders(origProviders, origOrder)
+	})
+
+	t.Run("deletes deployment through model provider and removes from store", func(t *testing.T) {
+		fp := &fakeProvider{providerID: "fake-cloud", providerLabel: "FakeCloud", coldStartText: "~2 min"}
+		registerProvider(fp)
+		s := newTestStore(t)
+		s.idLocks = map[string]*sync.Mutex{}
+		modelStore = s
+		m := &Model{ID: "m1", Provider: "fake-cloud", HFRepo: "O/M", GPUs: []string{"1xB300"}, Context: 32768, DiskGB: 300, DeployID: "dep-1", DeployName: "m1-1"}
+		m.normalize()
+		_ = s.add(m)
+
+		resp := removeModelResponse("", "m1")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("remove status=%d body=%s", resp.StatusCode, resp.Body)
+		}
+		if !slices.Equal(fp.removes, []string{"dep-1"}) {
+			t.Errorf("removes=%v want [dep-1]", fp.removes)
+		}
+		if s.has("m1") {
+			t.Error("model still in store after remove")
+		}
+	})
+
+	t.Run("provider remove failure returns 502 and keeps model in store", func(t *testing.T) {
+		fp := &fakeProvider{
+			providerID:    "fake-cloud",
+			providerLabel: "FakeCloud",
+			coldStartText: "~2 min",
+			removeFn: func(*Model, string) error {
+				return providerError("fake-cloud", http.StatusInternalServerError, []byte("delete failed"))
+			},
+		}
+		registerProvider(fp)
+		s := newTestStore(t)
+		s.idLocks = map[string]*sync.Mutex{}
+		modelStore = s
+		m := &Model{ID: "m1", Provider: "fake-cloud", HFRepo: "O/M", GPUs: []string{"1xB300"}, Context: 32768, DiskGB: 300, DeployID: "dep-1"}
+		m.normalize()
+		_ = s.add(m)
+
+		resp := removeModelResponse("", "m1")
+		if resp.StatusCode != http.StatusBadGateway {
+			t.Fatalf("remove status=%d want 502: %s", resp.StatusCode, resp.Body)
+		}
+		if !s.has("m1") {
+			t.Error("model was removed from store despite provider remove failure")
+		}
+	})
+
+	t.Run("model with only deploy_name finds deployment via status and deletes it", func(t *testing.T) {
+		fp := &fakeProvider{
+			providerID:    "fake-cloud",
+			providerLabel: "FakeCloud",
+			coldStartText: "~2 min",
+			depByModel:    map[string]*deployment{"m1": {ID: "dep-by-name", Name: "m1-abc", Status: "deploying"}},
+		}
+		registerProvider(fp)
+		s := newTestStore(t)
+		s.idLocks = map[string]*sync.Mutex{}
+		modelStore = s
+		m := &Model{ID: "m1", Provider: "fake-cloud", HFRepo: "O/M", GPUs: []string{"1xB300"}, Context: 32768, DiskGB: 300, DeployName: "m1-abc"}
+		m.normalize()
+		_ = s.add(m)
+
+		resp := removeModelResponse("", "m1")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("remove status=%d body=%s", resp.StatusCode, resp.Body)
+		}
+		if !slices.Equal(fp.removes, []string{"dep-by-name"}) {
+			t.Errorf("removes=%v want [dep-by-name]", fp.removes)
+		}
+		if s.has("m1") {
+			t.Error("model still in store after name-only remove")
+		}
+	})
+}
+
+func TestListModelsContract(t *testing.T) {
+	origStore := modelStore
+	origConfig := getConfig()
+	origProviders, origOrder := snapshotProviders()
+	origDir, origCredentials := snapshotCredentials()
+	t.Cleanup(func() {
+		modelStore = origStore
+		configMu.Lock()
+		configCache = origConfig
+		configMu.Unlock()
+		restoreProviders(origProviders, origOrder)
+		restoreCredentials(origDir, origCredentials)
+	})
+
+	applyConfigYAML([]byte("idle-minutes: 15\nnebius-project-id: project-test123\n"))
+	restoreProviders(map[string]provider{}, nil)
+
+	okProvider := &fakeProvider{
+		providerID:    "cloud-ok",
+		providerLabel: "CloudOK",
+		coldStartText: "~2 min",
+		catalog:       []gpuOption{{Name: "1xB300", USDPerHour: 3.25, Available: true}},
+		depByModel:    map[string]*deployment{"m-ok": {ID: "dep-ok", Name: "m-ok-1", Status: "running", Endpoint: "https://ok.example", GPU: "1xB300"}},
+	}
+	unconfiguredProvider := &fakeProvider{
+		providerID:    "cloud-unconf",
+		providerLabel: "CloudUnconf",
+		coldStartText: "~4 min",
+	}
+	failingProvider := &fakeProvider{
+		providerID:    "cloud-fail",
+		providerLabel: "CloudFail",
+		coldStartText: "~6 min",
+		catalog:       []gpuOption{{Name: "1xB300", USDPerHour: 9.99, Available: true}},
+		statusFn: func([]*Model) (map[string]*deployment, error) {
+			return nil, errors.New("provider status failed")
+		},
+	}
+	registerProvider(okProvider)
+	registerProvider(unconfiguredProvider)
+	registerProvider(failingProvider)
+	restoreCredentials(t.TempDir(), map[string]string{
+		"cloud-ok":   "key-ok",
+		"cloud-fail": "key-fail",
+	})
+
+	s := newTestStore(t)
+	s.idLocks = map[string]*sync.Mutex{}
+	modelStore = s
+	for _, m := range []*Model{
+		{ID: "m-ok", Provider: "cloud-ok", HFRepo: "O/A", GPUs: []string{"1xB300"}, Context: 32768, DiskGB: 300, GPU: "1xB300"},
+		{ID: "m-unconf", Provider: "cloud-unconf", HFRepo: "O/B", GPUs: []string{"1xB300"}, Context: 32768, DiskGB: 300},
+		{ID: "m-fail", Provider: "cloud-fail", HFRepo: "O/C", GPUs: []string{"1xB300"}, Context: 32768, DiskGB: 300, GPU: "1xB300"},
+		{ID: "m-unknown", Provider: "ghost-cloud", HFRepo: "O/D", GPUs: []string{"1xB300"}, Context: 32768, DiskGB: 300},
+	} {
+		m.normalize()
+		_ = s.add(m)
+	}
+
+	resp := listModelsResponse("")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("listModels status=%d body=%s", resp.StatusCode, resp.Body)
+	}
+
+	var out struct {
+		Models          []modelView    `json:"models"`
+		Providers       []providerView `json:"providers"`
+		IdleMinutes     int            `json:"idle_minutes"`
+		NebiusProjectID string         `json:"nebius_project_id"`
+	}
+	if err := json.Unmarshal(resp.Body, &out); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if out.IdleMinutes != 15 || out.NebiusProjectID != "project-test123" {
+		t.Errorf("config fields=(%d,%q) want (15,project-test123)", out.IdleMinutes, out.NebiusProjectID)
+	}
+
+	providersByName := map[string]providerView{}
+	for _, view := range out.Providers {
+		providersByName[view.ID] = view
+	}
+	if len(providersByName) != 3 {
+		t.Fatalf("providers=%+v want 3", out.Providers)
+	}
+	if !providersByName["cloud-ok"].Configured || len(providersByName["cloud-ok"].GPUs) != 1 || providersByName["cloud-ok"].ColdStart != "~2 min" {
+		t.Errorf("cloud-ok view wrong: %+v", providersByName["cloud-ok"])
+	}
+	if providersByName["cloud-unconf"].Configured || len(providersByName["cloud-unconf"].GPUs) != 0 {
+		t.Errorf("cloud-unconf view wrong: %+v", providersByName["cloud-unconf"])
+	}
+	if !providersByName["cloud-fail"].Configured || providersByName["cloud-fail"].Error != "provider status failed" {
+		t.Errorf("cloud-fail view wrong: %+v", providersByName["cloud-fail"])
+	}
+
+	modelsByID := map[string]modelView{}
+	for _, view := range out.Models {
+		modelsByID[view.ID] = view
+	}
+	if modelsByID["m-ok"].Status != "running" || modelsByID["m-ok"].USDPerHour != 3.25 || modelsByID["m-ok"].Endpoint != "https://ok.example" {
+		t.Errorf("m-ok view wrong: %+v", modelsByID["m-ok"])
+	}
+	if modelsByID["m-unconf"].Status != "unknown" {
+		t.Errorf("m-unconf status=%q want unknown", modelsByID["m-unconf"].Status)
+	}
+	if modelsByID["m-fail"].Status != "unknown" || modelsByID["m-fail"].USDPerHour != 9.99 {
+		t.Errorf("m-fail view wrong: %+v", modelsByID["m-fail"])
+	}
+	if modelsByID["m-unknown"].Status != "unknown" || !strings.Contains(modelsByID["m-unknown"].Error, "unknown provider") {
+		t.Errorf("m-unknown view wrong: %+v", modelsByID["m-unknown"])
+	}
+}
+
+func TestPrepareUpstreamRunningPath(t *testing.T) {
+	origStore := modelStore
+	origProviders, origOrder := snapshotProviders()
+	t.Cleanup(func() {
+		modelStore = origStore
+		restoreProviders(origProviders, origOrder)
+	})
+
+	fp := &fakeProvider{
+		providerID:    "fake-cloud",
+		providerLabel: "FakeCloud",
+		coldStartText: "~2 min",
+		depByModel: map[string]*deployment{
+			"m-ready":       {ID: "pod-1", Name: "m-ready-1", Status: "running", Endpoint: "https://pod-1.fake.example", GPU: "1xB300"},
+			"m-no-endpoint": {ID: "pod-2", Name: "m-no-ep-1", Status: "running", Endpoint: "", GPU: "1xB300"},
+		},
+	}
+	registerProvider(fp)
+
+	s := newTestStore(t)
+	s.idLocks = map[string]*sync.Mutex{}
+	modelStore = s
+	for _, m := range []*Model{
+		{ID: "m-ready", Provider: "fake-cloud", HFRepo: "O/A", GPUs: []string{"1xB300"}, Context: 32768, DiskGB: 300, EnableThinking: true, DeployID: "pod-1", EndpointKey: "tok-secret"},
+		{ID: "m-no-endpoint", Provider: "fake-cloud", HFRepo: "O/B", GPUs: []string{"1xB300"}, Context: 32768, DiskGB: 300, DeployID: "pod-2", EndpointKey: "tok-secret"},
+	} {
+		m.normalize()
+		_ = s.add(m)
+	}
+
+	url, headers, body, _, providerID, errResp := prepareUpstream(&executorRequest{
+		ExecutorRequest: pluginapi.ExecutorRequest{
+			Model:        "m-ready[1m]",
+			SourceFormat: "openai",
+			Payload:      []byte(`{"model":"m-ready[1m]","messages":[]}`),
+		},
+	})
+	if errResp != nil {
+		t.Fatalf("unexpected error envelope: %s", errResp)
+	}
+	if url != "https://pod-1.fake.example/v1/chat/completions" || providerID != "fake-cloud" || headers["Authorization"][0] != "Bearer tok-secret" {
+		t.Fatalf("running upstream=(%q,%v,%q)", url, headers, providerID)
+	}
+	var rewritten map[string]any
+	if err := json.Unmarshal(body, &rewritten); err != nil || rewritten["model"] != "m-ready" {
+		t.Fatalf("rewritten body=%s want model=m-ready", body)
+	}
+
+	_, _, _, _, _, missingResp := prepareUpstream(&executorRequest{
+		ExecutorRequest: pluginapi.ExecutorRequest{
+			Model:        "m-no-endpoint",
+			SourceFormat: "openai",
+			Payload:      []byte(`{"model":"m-no-endpoint","messages":[]}`),
+		},
+	})
+	var env pluginabi.Envelope
+	_ = json.Unmarshal(missingResp, &env)
+	if env.Error == nil || env.Error.HTTPStatus != http.StatusBadGateway || env.Error.Code != "fake-cloud_error" {
+		t.Fatalf("empty endpoint error=%+v want 502 fake-cloud_error", env.Error)
 	}
 }

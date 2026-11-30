@@ -54,29 +54,26 @@ func getConfig() pluginConfig {
 	return configCache
 }
 
-// Provider credentials are entered on the plugin page and kept in per-provider 0600 files next to
-// the state file, not in config.yaml: CPA config fields render as plain text.
+// Keep credentials in 0600 files rather than config.yaml, which CPA renders in plain text.
 var (
-	credMu   sync.RWMutex
-	credDir  string
-	credVals = map[string]string{}
+	credentialsMu  sync.RWMutex
+	credentialsDir string
+	credentials    = map[string]string{}
 )
 
 func providerCredential(providerID string) string {
-	credMu.RLock()
-	defer credMu.RUnlock()
-	return credVals[providerID]
+	credentialsMu.RLock()
+	defer credentialsMu.RUnlock()
+	return credentials[providerID]
 }
 
 func credentialPath(dir, providerID string) string {
 	return filepath.Join(dir, "gpu-autoscale-"+providerID+".key")
 }
 
-// loadCredentials reads each registered provider's key file beside stateFile. For DeepInfra, a
-// missing new file falls back to the legacy deepinfra-autoscale.key in the same directory.
 func loadCredentials(stateFile string) {
 	dir := filepath.Dir(stateFile)
-	vals := map[string]string{}
+	loaded := map[string]string{}
 	for _, p := range allProviders() {
 		id := p.id()
 		data, err := os.ReadFile(credentialPath(dir, id))
@@ -84,42 +81,39 @@ func loadCredentials(stateFile string) {
 			data, err = os.ReadFile(filepath.Join(dir, "deepinfra-autoscale.key"))
 		}
 		if err == nil {
-			vals[id] = strings.TrimSpace(string(data))
+			loaded[id] = strings.TrimSpace(string(data))
 		}
 	}
-	credMu.Lock()
-	credDir, credVals = dir, vals
-	credMu.Unlock()
+
+	credentialsMu.Lock()
+	credentialsDir, credentials = dir, loaded
+	credentialsMu.Unlock()
 }
 
-// saveProviderCredential persists a provider credential atomically to its new-name 0600 file and
-// resets that provider's caches.
 func saveProviderCredential(providerID, value string) error {
-	credMu.Lock()
-	dir := credDir
-	if dir == "" {
-		dir = filepath.Dir(getConfig().StateFile)
-	}
+	credentialsMu.Lock()
+	dir := credentialsDir
 	path := credentialPath(dir, providerID)
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		credMu.Unlock()
+
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		credentialsMu.Unlock()
 		return fmt.Errorf("mkdir key dir: %w", err)
 	}
+
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, []byte(value+"\n"), 0o600); err != nil {
-		credMu.Unlock()
+		credentialsMu.Unlock()
 		return fmt.Errorf("write key: %w", err)
 	}
 	if err := os.Rename(tmp, path); err != nil {
-		credMu.Unlock()
+		credentialsMu.Unlock()
 		return fmt.Errorf("rename key: %w", err)
 	}
-	if credVals == nil {
-		credVals = map[string]string{}
-	}
-	credVals[providerID] = value
-	credMu.Unlock()
-	if p, ok := getProvider(providerID); ok {
+
+	credentials[providerID] = value
+	credentialsMu.Unlock()
+
+	if p, err := lookupProvider(providerID); err == nil {
 		p.resetCache()
 	}
 	return nil

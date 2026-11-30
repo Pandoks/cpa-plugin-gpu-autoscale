@@ -51,7 +51,7 @@ func dispatch(method string, req []byte) (out []byte) {
 		// Stop the ticker cleanly while the host is still alive, so it can't fire after the plugin
 		// is unloaded/replaced. Running deployments are intentionally left as-is: a config reload
 		// quiesces too, and the replacement instance re-adopts them (bounded by the idle window);
-		// a real CPA shutdown relies on that re-adoption on restart plus a DeepInfra spending limit.
+		// a real CPA shutdown relies on that re-adoption on restart plus provider spending limits.
 		stopAutoscaler()
 		return envelope(struct{}{}, nil)
 	}

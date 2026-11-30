@@ -31,9 +31,9 @@ type runtimeSpec struct {
 }
 
 func buildRuntime(m *Model, gpuCount int, cacheDir string) runtimeSpec {
-	rt := m.Runtime
-	if rt == "" {
-		rt = runtimeVLLM
+	runtime := m.Runtime
+	if runtime == "" {
+		runtime = runtimeVLLM
 	}
 
 	var spec runtimeSpec
@@ -43,75 +43,48 @@ func buildRuntime(m *Model, gpuCount int, cacheDir string) runtimeSpec {
 		}
 	}
 
-	if rt == runtimeSGLang {
+	isSGLang := runtime == runtimeSGLang
+	var (
+		args               []string
+		tensorParallelFlag string
+		contextFlag        string
+		batchFlag          string
+	)
+	if isSGLang {
 		spec.Image = defaultSGLangImage
-		if m.Image != "" {
-			spec.Image = m.Image
-		}
 		spec.Entrypoint = []string{"python3", "-m", "sglang.launch_server"}
-		args := []string{"--model-path", m.HFRepo}
-		if m.Revision != "" {
-			args = append(args, "--revision", m.Revision)
-		}
-		if gpuCount > 0 {
-			args = append(args, "--tp-size", strconv.Itoa(gpuCount))
-		}
-		if m.Context > 0 {
-			args = append(args, "--context-length", strconv.FormatInt(m.Context, 10))
-		}
-		if m.MaxBatchSize > 0 {
-			args = append(args, "--max-running-requests", strconv.Itoa(m.MaxBatchSize))
-		}
-		if m.Quantization != "" {
-			args = append(args, "--quantization", m.Quantization)
-		}
-		if m.ToolParser != "" {
-			args = append(args, "--tool-call-parser", m.ToolParser)
-		}
-		if m.ReasoningParser != "" {
-			args = append(args, "--reasoning-parser", m.ReasoningParser)
-		}
-		if m.EnableThinking {
-			args = append(args, "--default-chat-template-kwargs", `{"enable_thinking":true}`)
-		}
-		args = append(args,
-			"--host", "0.0.0.0",
-			"--port", strconv.Itoa(runtimePort),
-			"--served-model-name", m.ID,
-		)
-		if m.EndpointKey != "" {
-			args = append(args, "--api-key", m.EndpointKey)
-		}
-		if len(m.ExtraArgs) > 0 {
-			args = append(args, m.ExtraArgs...)
-		}
-		spec.Args = args
-		return spec
+		args = []string{"--model-path", m.HFRepo}
+		tensorParallelFlag, contextFlag, batchFlag = "--tp-size", "--context-length", "--max-running-requests"
+	} else {
+		spec.Image = defaultVLLMImage
+		spec.Entrypoint = []string{"vllm", "serve"}
+		args = []string{m.HFRepo}
+		tensorParallelFlag, contextFlag, batchFlag = "--tensor-parallel-size", "--max-model-len", "--max-num-seqs"
 	}
-
-	spec.Image = defaultVLLMImage
 	if m.Image != "" {
 		spec.Image = m.Image
 	}
-	spec.Entrypoint = []string{"vllm", "serve"}
-	args := []string{m.HFRepo}
+
 	if m.Revision != "" {
 		args = append(args, "--revision", m.Revision)
 	}
 	if gpuCount > 0 {
-		args = append(args, "--tensor-parallel-size", strconv.Itoa(gpuCount))
+		args = append(args, tensorParallelFlag, strconv.Itoa(gpuCount))
 	}
 	if m.Context > 0 {
-		args = append(args, "--max-model-len", strconv.FormatInt(m.Context, 10))
+		args = append(args, contextFlag, strconv.FormatInt(m.Context, 10))
 	}
 	if m.MaxBatchSize > 0 {
-		args = append(args, "--max-num-seqs", strconv.Itoa(m.MaxBatchSize))
+		args = append(args, batchFlag, strconv.Itoa(m.MaxBatchSize))
 	}
 	if m.Quantization != "" {
 		args = append(args, "--quantization", m.Quantization)
 	}
 	if m.ToolParser != "" {
-		args = append(args, "--enable-auto-tool-choice", "--tool-call-parser", m.ToolParser)
+		if !isSGLang {
+			args = append(args, "--enable-auto-tool-choice")
+		}
+		args = append(args, "--tool-call-parser", m.ToolParser)
 	}
 	if m.ReasoningParser != "" {
 		args = append(args, "--reasoning-parser", m.ReasoningParser)
@@ -119,14 +92,18 @@ func buildRuntime(m *Model, gpuCount int, cacheDir string) runtimeSpec {
 	if m.EnableThinking {
 		args = append(args, "--default-chat-template-kwargs", `{"enable_thinking":true}`)
 	}
-	if len(m.GenerationConfig) > 0 {
-		generationConfig, _ := json.Marshal(m.GenerationConfig)
-		args = append(args, "--override-generation-config", string(generationConfig))
+
+	if !isSGLang {
+		if len(m.GenerationConfig) > 0 {
+			generationConfig, _ := json.Marshal(m.GenerationConfig)
+			args = append(args, "--override-generation-config", string(generationConfig))
+		}
+		if len(m.SpeculativeConfig) > 0 {
+			speculativeConfig, _ := json.Marshal(m.SpeculativeConfig)
+			args = append(args, "--speculative-config", string(speculativeConfig))
+		}
 	}
-	if len(m.SpeculativeConfig) > 0 {
-		speculativeConfig, _ := json.Marshal(m.SpeculativeConfig)
-		args = append(args, "--speculative-config", string(speculativeConfig))
-	}
+
 	args = append(args,
 		"--host", "0.0.0.0",
 		"--port", strconv.Itoa(runtimePort),
@@ -135,10 +112,7 @@ func buildRuntime(m *Model, gpuCount int, cacheDir string) runtimeSpec {
 	if m.EndpointKey != "" {
 		args = append(args, "--api-key", m.EndpointKey)
 	}
-	if len(m.ExtraArgs) > 0 {
-		args = append(args, m.ExtraArgs...)
-	}
-	spec.Args = args
+	spec.Args = append(args, m.ExtraArgs...)
 	return spec
 }
 
@@ -160,15 +134,11 @@ func selfHostedUpstream(m *Model, anthropic bool) (url string, headers map[strin
 	return base + "/v1/chat/completions", headers, m.ID
 }
 
-// probeReady bounds the GET /v1/models check because host.http.do has no default timeout and vLLM
-// accepts TCP connections before it finishes loading weights.
+// Bound readiness probes because host.http.do has no timeout and vLLM accepts TCP before loading.
 func probeReady(do httpDoFunc, callbackID, endpoint, endpointKey string, timeout time.Duration) bool {
 	base := strings.TrimRight(endpoint, "/")
 	if base == "" {
 		return false
-	}
-	if timeout <= 0 {
-		timeout = readinessTimeout
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
@@ -183,16 +153,11 @@ func probeReady(do httpDoFunc, callbackID, endpoint, endpointKey string, timeout
 type readinessCache struct {
 	mu      sync.Mutex
 	readyAt map[string]time.Time
-	ttl     time.Duration
 }
 
 func (c *readinessCache) check(do httpDoFunc, callbackID, deployID, endpoint, endpointKey string) bool {
-	ttl := c.ttl
-	if ttl <= 0 {
-		ttl = readinessCacheTTL
-	}
 	c.mu.Lock()
-	if at, ok := c.readyAt[deployID]; ok && time.Since(at) < ttl {
+	if at, ok := c.readyAt[deployID]; ok && time.Since(at) < readinessCacheTTL {
 		c.mu.Unlock()
 		return true
 	}

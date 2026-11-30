@@ -63,15 +63,14 @@ type hostStreamEmitRequest struct {
 	Error    string `json:"error,omitempty"`
 }
 
-// httpDo performs a non-streaming outbound HTTP request through the host (so CPA's request-log
-// and proxy settings apply). When ctx is cancelable, an operation id is opened so cancellation or
-// deadline expiry aborts the in-flight host call via host.http.cancel.
+// httpDo routes through the host so CPA's proxy, request log, and cancellation apply.
 func httpDo(ctx context.Context, callbackID, method, url string, headers map[string][]string, body []byte) (*pluginapi.HTTPResponse, error) {
-	if ctx != nil && ctx.Err() != nil {
+	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
+
 	var operationID string
-	if ctx != nil && ctx.Done() != nil {
+	if ctx.Done() != nil {
 		openReq, _ := json.Marshal(hostHTTPOperationOpenRequest{HostCallbackID: callbackID})
 		rawOpen, err := callHost(pluginabi.MethodHostHTTPOperationOpen, openReq)
 		if err != nil {
@@ -83,23 +82,19 @@ func httpDo(ctx context.Context, callbackID, method, url string, headers map[str
 		}
 		operationID = opened.OperationID
 
-		done := make(chan struct{})
-		finished := make(chan struct{})
-		go func() {
-			defer close(finished)
-			select {
-			case <-ctx.Done():
-				cancelReq, _ := json.Marshal(hostHTTPCancelRequest{
-					HostCallbackID: callbackID,
-					OperationID:    operationID,
-				})
-				_, _ = callHost(pluginabi.MethodHostHTTPCancel, cancelReq)
-			case <-done:
-			}
-		}()
+		cancelDone := make(chan struct{})
+		stop := context.AfterFunc(ctx, func() {
+			defer close(cancelDone)
+			cancelReq, _ := json.Marshal(hostHTTPCancelRequest{
+				HostCallbackID: callbackID,
+				OperationID:    operationID,
+			})
+			_, _ = callHost(pluginabi.MethodHostHTTPCancel, cancelReq)
+		})
 		defer func() {
-			close(done)
-			<-finished
+			if !stop() {
+				<-cancelDone
+			}
 		}()
 	}
 

@@ -34,8 +34,7 @@ func handleExecutorIdentifier() []byte {
 	return envelope(map[string]string{"identifier": pluginID}, nil)
 }
 
-// rewriteModel sets the upstream "model" field in a chat payload, preserving numeric precision
-// with UseNumber. For a model with thinking off it also turns thinking off per request.
+// UseNumber preserves numeric precision when rewriting the upstream request JSON.
 func rewriteModel(payload []byte, modelName string, thinkingOff, anthropic bool) []byte {
 	dec := json.NewDecoder(bytes.NewReader(payload))
 	dec.UseNumber()
@@ -327,7 +326,7 @@ func drainStreamError(hostStream string) string {
 }
 
 func handleExecutorCountTokens(req []byte) []byte {
-	// DeepInfra's chat endpoints expose no token-count API; let the host fall back.
+	// Let the host fall back to its own token counter.
 	return errorEnvelope("unsupported", "count_tokens is not supported by gpu-autoscale")
 }
 
