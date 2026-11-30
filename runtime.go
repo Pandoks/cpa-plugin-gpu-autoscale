@@ -136,13 +136,13 @@ func selfHostedUpstream(m *Model, anthropic bool) (url string, headers map[strin
 }
 
 // Bound readiness probes because host.http.do has no timeout and vLLM accepts TCP before loading.
-func probeReady(do httpDoFunc, endpoint, endpointKey string, timeout time.Duration) bool {
+func probeReady(do httpDoFunc, endpoint, endpointKey string) bool {
 	base := strings.TrimRight(endpoint, "/")
 	if base == "" {
 		return false
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(context.Background(), readinessTimeout)
 	defer cancel()
 
 	headers := map[string][]string{}
@@ -185,7 +185,7 @@ func (c *readinessCache) check(do httpDoFunc, deployID, endpoint, endpointKey st
 	}
 	c.mu.Unlock()
 
-	ready := probeReady(do, endpoint, endpointKey, readinessTimeout)
+	ready := probeReady(do, endpoint, endpointKey)
 
 	c.mu.Lock()
 	if c.entries == nil {

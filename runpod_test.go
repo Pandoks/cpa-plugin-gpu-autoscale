@@ -23,7 +23,27 @@ func newTestRunPodProvider(t *testing.T, handler http.HandlerFunc) (*runPodProvi
 	t.Cleanup(func() { restoreCredentials(origDir, origCredentials) })
 	restoreCredentials(t.TempDir(), map[string]string{providerRunPod: "rp-test-key"})
 
-	server := httptest.NewServer(handler)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/proxy/") {
+			if r.Method != "GET" {
+				t.Errorf("proxy probe method=%s want GET", r.Method)
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			handler(w, r)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer rp-test-key" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if r.Method == "POST" && r.Header.Get("Content-Type") != "application/json" {
+			t.Errorf("RunPod %s %s Content-Type=%q want application/json", r.Method, r.URL.Path, r.Header.Get("Content-Type"))
+			w.WriteHeader(http.StatusUnsupportedMediaType)
+			return
+		}
+		handler(w, r)
+	}))
 	t.Cleanup(server.Close)
 	p := &runPodProvider{
 		baseURL:      server.URL,
@@ -34,12 +54,21 @@ func newTestRunPodProvider(t *testing.T, handler http.HandlerFunc) (*runPodProvi
 }
 
 func TestRunPodNoHTTPWithoutCredential(t *testing.T) {
+	origDir, origCredentials := snapshotCredentials()
+	t.Cleanup(func() { restoreCredentials(origDir, origCredentials) })
+	restoreCredentials(t.TempDir(), map[string]string{})
+
 	var hits atomic.Int32
-	p, _ := newTestRunPodProvider(t, func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
 		w.WriteHeader(http.StatusInternalServerError)
-	})
-	restoreCredentials(t.TempDir(), map[string]string{})
+	}))
+	defer server.Close()
+	p := &runPodProvider{
+		baseURL:      server.URL,
+		proxyPattern: server.URL + "/proxy/%s/%d",
+		do:           testHTTPDo,
+	}
 
 	const want = "RunPod API key not configured"
 	check := func(name string, err error) {
@@ -73,11 +102,15 @@ func TestRunPodCreate(t *testing.T) {
 	}
 	allowedGPUKeys := map[string]bool{"id": true, "count": true, "minCudaVersion": true}
 	allowedMountKeys := map[string]bool{"persistent": true, "network": true}
+	allowedPersistentKeys := map[string]bool{"size": true, "path": true}
+	allowedNetworkKeys := map[string]bool{"volumeId": true, "path": true}
 
 	cases := []struct {
 		name              string
 		model             *Model
 		gpu               string
+		wantGPUID         string
+		wantGPUCount      int
 		wantImage         string
 		wantEntrypoint    []string
 		wantCmdPrefix     []string
@@ -102,10 +135,12 @@ func TestRunPodCreate(t *testing.T) {
 				ExtraArgs:   []string{"--tokenizer-mode", "auto"},
 			},
 			gpu:              "2xNVIDIA B200",
-			wantImage:        defaultVLLMImage,
+			wantGPUID:        "NVIDIA B200",
+			wantGPUCount:     2,
+			wantImage:        "vllm/vllm-openai:v0.34.0",
 			wantEntrypoint:   []string{"vllm", "serve"},
 			wantCmdPrefix:    []string{"Owner/Model", "--tensor-parallel-size", "2"},
-			wantDisk:         runPodContainerDiskGB,
+			wantDisk:         60,
 			wantCacheDir:     "/workspace/.cache/huggingface",
 			wantPersistentGB: 300,
 		},
@@ -122,10 +157,12 @@ func TestRunPodCreate(t *testing.T) {
 				EndpointKey: "ep-secret-tiny",
 			},
 			gpu:              "1xNVIDIA B300 SXM6 AC",
-			wantImage:        defaultVLLMImage,
+			wantGPUID:        "NVIDIA B300 SXM6 AC",
+			wantGPUCount:     1,
+			wantImage:        "vllm/vllm-openai:v0.34.0",
 			wantEntrypoint:   []string{"vllm", "serve"},
 			wantCmdPrefix:    []string{"Owner/Tiny", "--tensor-parallel-size", "1"},
-			wantDisk:         runPodContainerDiskGB,
+			wantDisk:         60,
 			wantCacheDir:     "/workspace/.cache/huggingface",
 			wantPersistentGB: 10,
 		},
@@ -144,7 +181,9 @@ func TestRunPodCreate(t *testing.T) {
 				ExtraArgs:   []string{"--disable-cuda-graph"},
 			},
 			gpu:               "1xNVIDIA B300 SXM6 AC",
-			wantImage:         defaultSGLangImage,
+			wantGPUID:         "NVIDIA B300 SXM6 AC",
+			wantGPUCount:      1,
+			wantImage:         "lmsysorg/sglang:v0.5.23-cu130",
 			wantEntrypoint:    []string{"python3", "-m", "sglang.launch_server"},
 			wantCmdPrefix:     []string{"--model-path", "Pandoks/RED-SNOW-5.3-Flash-NVFP4-noloop", "--tp-size", "1"},
 			wantDisk:          80,
@@ -153,6 +192,94 @@ func TestRunPodCreate(t *testing.T) {
 			wantVolumeID:      "vol-eu1",
 			wantVolumeLookups: 1,
 		},
+	}
+
+	validateRunPodCreateBody := func(body map[string]any) (int, string) {
+		for k := range body {
+			if !allowedTopKeys[k] {
+				return http.StatusUnprocessableEntity, "unknown field " + k
+			}
+		}
+		if name, _ := body["name"].(string); name == "" {
+			return http.StatusUnprocessableEntity, "missing name"
+		}
+		if image, _ := body["image"].(string); image == "" {
+			return http.StatusUnprocessableEntity, "missing image"
+		}
+		disk, ok := body["disk"].(float64)
+		if !ok || disk < 1 || disk != float64(int(disk)) {
+			return http.StatusUnprocessableEntity, "disk must be an integer >= 1"
+		}
+		gpuObj, ok := body["gpu"].(map[string]any)
+		if !ok {
+			return http.StatusUnprocessableEntity, "missing gpu"
+		}
+		for k := range gpuObj {
+			if !allowedGPUKeys[k] {
+				return http.StatusUnprocessableEntity, "unknown gpu field " + k
+			}
+		}
+		if gpuID, _ := gpuObj["id"].(string); gpuID == "" {
+			return http.StatusUnprocessableEntity, "missing gpu.id"
+		}
+		if count, ok := gpuObj["count"].(float64); !ok || count < 1 {
+			return http.StatusUnprocessableEntity, "gpu.count must be >= 1"
+		}
+		mounts, ok := body["mounts"].(map[string]any)
+		if !ok {
+			return http.StatusUnprocessableEntity, "missing mounts"
+		}
+		for k := range mounts {
+			if !allowedMountKeys[k] {
+				return http.StatusUnprocessableEntity, "unknown mounts field " + k
+			}
+		}
+		_, hasPersistent := mounts["persistent"]
+		_, hasNetwork := mounts["network"]
+		if hasPersistent && hasNetwork {
+			return http.StatusBadRequest, "persistent and network mounts are mutually exclusive"
+		}
+		if hasPersistent {
+			persistent, ok := mounts["persistent"].(map[string]any)
+			if !ok {
+				return http.StatusUnprocessableEntity, "invalid persistent mount"
+			}
+			for k := range persistent {
+				if !allowedPersistentKeys[k] {
+					return http.StatusUnprocessableEntity, "unknown persistent field " + k
+				}
+			}
+			if size, ok := persistent["size"].(float64); !ok || size < 10 {
+				return http.StatusUnprocessableEntity, "persistent size must be >= 10"
+			}
+			if mountPath, _ := persistent["path"].(string); mountPath == "" {
+				return http.StatusUnprocessableEntity, "persistent path required"
+			}
+		}
+		if hasNetwork {
+			network, ok := mounts["network"].([]any)
+			if !ok || len(network) == 0 {
+				return http.StatusUnprocessableEntity, "invalid network mount"
+			}
+			for _, item := range network {
+				entry, ok := item.(map[string]any)
+				if !ok {
+					return http.StatusUnprocessableEntity, "invalid network mount entry"
+				}
+				for k := range entry {
+					if !allowedNetworkKeys[k] {
+						return http.StatusUnprocessableEntity, "unknown network mount field " + k
+					}
+				}
+				if vid, _ := entry["volumeId"].(string); vid == "" {
+					return http.StatusUnprocessableEntity, "network volumeId required"
+				}
+				if mountPath, _ := entry["path"].(string); mountPath == "" {
+					return http.StatusUnprocessableEntity, "network path required"
+				}
+			}
+		}
+		return 0, ""
 	}
 
 	for _, testCase := range cases {
@@ -167,10 +294,6 @@ func TestRunPodCreate(t *testing.T) {
 				gotBody        map[string]any
 			)
 			p, server := newTestRunPodProvider(t, func(w http.ResponseWriter, r *http.Request) {
-				if r.Header.Get("Authorization") != "Bearer rp-test-key" {
-					w.WriteHeader(http.StatusUnauthorized)
-					return
-				}
 				switch {
 				case r.Method == "GET" && r.URL.Path == "/network-volumes/vol-eu1":
 					mu.Lock()
@@ -186,7 +309,13 @@ func TestRunPodCreate(t *testing.T) {
 				case r.Method == "POST" && r.URL.Path == "/pods":
 					var body map[string]any
 					if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-						t.Errorf("decode create body: %v", err)
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					if code, msg := validateRunPodCreateBody(body); code != 0 {
+						w.WriteHeader(code)
+						_, _ = w.Write([]byte(msg))
+						return
 					}
 					mu.Lock()
 					gotMethod, gotPath = r.Method, r.URL.Path
@@ -221,15 +350,6 @@ func TestRunPodCreate(t *testing.T) {
 				t.Errorf("volumeLookups=%d want %d", volumeLookups, testCase.wantVolumeLookups)
 			}
 
-			for k := range gotBody {
-				if !allowedTopKeys[k] {
-					t.Errorf("unexpected top-level key %q (RunPod v2 rejects unknown fields with 422)", k)
-				}
-			}
-			if _, hasArgs := gotBody["args"]; hasArgs {
-				t.Error("create must not send raw args alongside entrypoint/cmd")
-			}
-
 			if gotBody["name"] != testCase.model.DeployName || gotBody["image"] != testCase.wantImage || gotBody["cloud"] != "SECURE" {
 				t.Errorf("core fields wrong: name=%v image=%v cloud=%v", gotBody["name"], gotBody["image"], gotBody["cloud"])
 			}
@@ -257,22 +377,11 @@ func TestRunPodCreate(t *testing.T) {
 			}
 
 			gpuObj := gotBody["gpu"].(map[string]any)
-			for k := range gpuObj {
-				if !allowedGPUKeys[k] {
-					t.Errorf("unexpected gpu key %q", k)
-				}
-			}
-			wantGPUID, wantCount, _ := parseGPU(testCase.gpu)
-			if gpuObj["id"] != wantGPUID || int(gpuObj["count"].(float64)) != wantCount || gpuObj["minCudaVersion"] != "13.0" {
-				t.Errorf("gpu=%+v want id=%q count=%d minCudaVersion=13.0", gpuObj, wantGPUID, wantCount)
+			if gpuObj["id"] != testCase.wantGPUID || int(gpuObj["count"].(float64)) != testCase.wantGPUCount || gpuObj["minCudaVersion"] != "13.0" {
+				t.Errorf("gpu=%+v want id=%q count=%d minCudaVersion=13.0", gpuObj, testCase.wantGPUID, testCase.wantGPUCount)
 			}
 
 			mounts := gotBody["mounts"].(map[string]any)
-			for k := range mounts {
-				if !allowedMountKeys[k] {
-					t.Errorf("unexpected mounts key %q", k)
-				}
-			}
 			if testCase.wantVolumeID != "" {
 				if _, hasPersistent := mounts["persistent"]; hasPersistent {
 					t.Error("network volume pod must not set mounts.persistent")
@@ -302,11 +411,45 @@ func TestRunPodCreate(t *testing.T) {
 			}
 
 			wantEndpoint := server.URL + "/proxy/pod-created-1/8000"
-			if dep.ID != "pod-created-1" || dep.Name != testCase.model.DeployName || dep.Status != "deploying" || dep.Endpoint != wantEndpoint || dep.GPU != testCase.gpu {
-				t.Errorf("dep=%+v want id=pod-created-1 status=deploying endpoint=%q gpu=%q", dep, wantEndpoint, testCase.gpu)
+			wantUpdatedAt := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC).Unix()
+			if dep.ID != "pod-created-1" || dep.Name != testCase.model.DeployName || dep.Status != "deploying" || dep.Endpoint != wantEndpoint || dep.GPU != testCase.gpu || dep.UpdatedAt != wantUpdatedAt {
+				t.Errorf("dep=%+v want id=pod-created-1 status=deploying endpoint=%q gpu=%q updatedAt=%d", dep, wantEndpoint, testCase.gpu, wantUpdatedAt)
 			}
 		})
 	}
+
+	t.Run("production proxy pattern formats https://<podId>-8000.proxy.runpod.net", func(t *testing.T) {
+		registered, err := lookupProvider(providerRunPod)
+		if err != nil {
+			t.Fatalf("lookup runpod provider: %v", err)
+		}
+		prodRunPod := registered.(*runPodProvider)
+
+		p, _ := newTestRunPodProvider(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != "POST" || r.URL.Path != "/pods" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":        "abc123pod",
+				"name":      "m1-prod",
+				"status":    "PROVISIONING",
+				"gpu":       map[string]any{"id": "NVIDIA B200", "count": 1},
+				"createdAt": "2026-11-30T12:00:00Z",
+			})
+		})
+		p.proxyPattern = prodRunPod.proxyPattern
+
+		m := &Model{ID: "m1", Provider: providerRunPod, HFRepo: "O/M", Context: 32768, DiskGB: 100, DeployName: "m1-prod", EndpointKey: "ep-k"}
+		dep, err := p.create("", m, "1xNVIDIA B200")
+		if err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		if dep.Endpoint != "https://abc123pod-8000.proxy.runpod.net" {
+			t.Fatalf("production endpoint=%q want https://abc123pod-8000.proxy.runpod.net", dep.Endpoint)
+		}
+	})
 }
 
 func TestRunPodStatus(t *testing.T) {
@@ -338,8 +481,8 @@ func TestRunPodStatus(t *testing.T) {
 				w.WriteHeader(http.StatusUnauthorized)
 				return
 			}
-			switch r.URL.Path {
-			case "/pods/pod-1":
+			switch {
+			case r.Method == "GET" && r.URL.Path == "/pods/pod-1":
 				mu.Lock()
 				code, resp := podCode, podResp
 				mu.Unlock()
@@ -347,14 +490,15 @@ func TestRunPodStatus(t *testing.T) {
 				if code == http.StatusOK {
 					_ = json.NewEncoder(w).Encode(resp)
 				}
-			case "/pods":
+			case r.Method == "GET" && r.URL.Path == "/pods":
 				mu.Lock()
 				listHits++
 				mu.Unlock()
 				w.WriteHeader(http.StatusOK)
 				_ = json.NewEncoder(w).Encode(map[string]any{"pods": []any{}, "pagination": map[string]any{"hasNextPage": false}})
 			default:
-				w.WriteHeader(http.StatusNotFound)
+				t.Errorf("unexpected RunPod status request %s %s", r.Method, r.URL.Path)
+				w.WriteHeader(http.StatusMethodNotAllowed)
 			}
 		})
 
@@ -424,8 +568,9 @@ func TestRunPodStatus(t *testing.T) {
 					t.Fatalf("got nil want status %q", testCase.wantStatus)
 				}
 				wantEndpoint := server.URL + "/proxy/pod-1/8000"
-				if dep.Status != testCase.wantStatus || dep.Endpoint != wantEndpoint || dep.GPU != "1xNVIDIA B300 SXM6 AC" {
-					t.Errorf("dep=%+v want status=%q endpoint=%q", dep, testCase.wantStatus, wantEndpoint)
+				wantUpdatedAt := time.Date(2026, 11, 30, 10, 2, 0, 0, time.UTC).Unix()
+				if dep.Status != testCase.wantStatus || dep.Endpoint != wantEndpoint || dep.GPU != "1xNVIDIA B300 SXM6 AC" || dep.UpdatedAt != wantUpdatedAt {
+					t.Errorf("dep=%+v want status=%q endpoint=%q updatedAt=%d", dep, testCase.wantStatus, wantEndpoint, wantUpdatedAt)
 				}
 				if testCase.wantFail && dep.FailReason == "" {
 					t.Error("ERROR pod must report non-empty FailReason")
@@ -527,24 +672,38 @@ func TestRunPodStatus(t *testing.T) {
 }
 
 func TestRunPodLifecycle(t *testing.T) {
-	t.Run("stop switches between stop action and terminate by volume", func(t *testing.T) {
+	t.Run("stop switches between stop action and terminate by volume, and stop/remove drop readiness cache", func(t *testing.T) {
 		var (
-			mu       sync.Mutex
-			requests []string
-			actions  []map[string]any
+			mu        sync.Mutex
+			requests  []string
+			actions   []map[string]any
+			podGets   int
+			probeCode = http.StatusOK
 		)
 		p, _ := newTestRunPodProvider(t, func(w http.ResponseWriter, r *http.Request) {
-			if r.Header.Get("Authorization") != "Bearer rp-test-key" {
-				w.WriteHeader(http.StatusUnauthorized)
+			if strings.HasPrefix(r.URL.Path, "/proxy/") {
+				mu.Lock()
+				code := probeCode
+				mu.Unlock()
+				w.WriteHeader(code)
 				return
 			}
 			mu.Lock()
 			requests = append(requests, r.Method+" "+r.URL.Path)
 			mu.Unlock()
 			switch {
+			case r.Method == "GET" && (r.URL.Path == "/pods/pod-persist" || r.URL.Path == "/pods/pod-vol"):
+				mu.Lock()
+				podGets++
+				mu.Unlock()
+				id := strings.TrimPrefix(r.URL.Path, "/pods/")
+				_ = json.NewEncoder(w).Encode(map[string]any{"id": id, "name": id + "-name", "status": "RUNNING"})
 			case r.Method == "POST" && r.URL.Path == "/pods/pod-persist/action":
 				var body map[string]any
-				_ = json.NewDecoder(r.Body).Decode(&body)
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil || len(body) != 1 || body["action"] != "stop" {
+					w.WriteHeader(http.StatusUnprocessableEntity)
+					return
+				}
 				mu.Lock()
 				actions = append(actions, body)
 				mu.Unlock()
@@ -558,10 +717,22 @@ func TestRunPodLifecycle(t *testing.T) {
 			}
 		})
 
-		if err := p.stop("", &Model{ID: "m1"}, &deployment{ID: "pod-persist"}); err != nil {
+		persistModel := &Model{ID: "m1", DeployID: "pod-persist", EndpointKey: "ep-k"}
+		volModel := &Model{ID: "m2", Volume: "vol-keep-me", DeployID: "pod-vol", EndpointKey: "ep-k"}
+
+		if deps, err := p.status("", []*Model{persistModel, volModel}); err != nil || deps["m1"].Status != "running" || deps["m2"].Status != "running" {
+			t.Fatalf("prime readiness status=(%v,%v)", deps, err)
+		}
+		mu.Lock()
+		requests = nil
+		podGets = 0
+		probeCode = http.StatusServiceUnavailable
+		mu.Unlock()
+
+		if err := p.stop("", persistModel, &deployment{ID: "pod-persist"}); err != nil {
 			t.Fatalf("stop persistent: %v", err)
 		}
-		if err := p.stop("", &Model{ID: "m2", Volume: "vol-keep-me"}, &deployment{ID: "pod-vol"}); err != nil {
+		if err := p.stop("", volModel, &deployment{ID: "pod-vol"}); err != nil {
 			t.Fatalf("stop volume: %v", err)
 		}
 
@@ -572,9 +743,20 @@ func TestRunPodLifecycle(t *testing.T) {
 		if len(actions) != 1 || actions[0]["action"] != "stop" || len(actions[0]) != 1 {
 			t.Errorf("stop action body=%+v want {action:stop}", actions)
 		}
+
+		deps, err := p.status("", []*Model{persistModel, volModel})
+		if err != nil {
+			t.Fatalf("post-stop status: %v", err)
+		}
+		if deps["m1"] == nil || deps["m1"].Status != "initializing" || deps["m2"] == nil || deps["m2"].Status != "initializing" {
+			t.Errorf("stop/remove did not drop readiness cache: deps=%+v", deps)
+		}
+		if podGets != 2 {
+			t.Errorf("podGets=%d want 2 after stop and remove dropped readiness cache", podGets)
+		}
 	})
 
-	t.Run("start maps 400 to errReplace and 409/429/5xx to errKeepDeployment", func(t *testing.T) {
+	t.Run("start maps 400 to errReplace and 409/429/5xx/transport error to errKeepDeployment", func(t *testing.T) {
 		var (
 			mu         sync.Mutex
 			statusCode int
@@ -582,12 +764,15 @@ func TestRunPodLifecycle(t *testing.T) {
 			actionBody map[string]any
 		)
 		p, _ := newTestRunPodProvider(t, func(w http.ResponseWriter, r *http.Request) {
-			if r.Method != "POST" || r.URL.Path != "/pods/pod-1/action" || r.Header.Get("Authorization") != "Bearer rp-test-key" {
+			if r.Method != "POST" || r.URL.Path != "/pods/pod-1/action" {
 				w.WriteHeader(http.StatusNotFound)
 				return
 			}
 			var body map[string]any
-			_ = json.NewDecoder(r.Body).Decode(&body)
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || len(body) != 1 || body["action"] != "start" {
+				w.WriteHeader(http.StatusUnprocessableEntity)
+				return
+			}
 			mu.Lock()
 			actionBody = body
 			code, out := statusCode, respBody
@@ -644,6 +829,20 @@ func TestRunPodLifecycle(t *testing.T) {
 				}
 			})
 		}
+
+		t.Run("transport error maps to errKeepDeployment", func(t *testing.T) {
+			transportErr := errors.New("connection reset by peer")
+			failingProvider := &runPodProvider{
+				baseURL: "http://127.0.0.1:1",
+				do: func(context.Context, string, string, string, map[string][]string, []byte) (*pluginapi.HTTPResponse, error) {
+					return nil, transportErr
+				},
+			}
+			err := failingProvider.start("", &Model{ID: "m1"}, &deployment{ID: "pod-1"})
+			if !errors.Is(err, transportErr) || !errors.Is(err, errKeepDeployment) || errors.Is(err, errReplace) {
+				t.Fatalf("transport start err=%v want transportErr + errKeepDeployment", err)
+			}
+		})
 	})
 
 	t.Run("remove succeeds on 204 and 404 without touching volumes", func(t *testing.T) {
@@ -709,15 +908,15 @@ func TestRunPodCatalogAndErrorFormat(t *testing.T) {
 			return
 		}
 
-		switch r.URL.Path {
-		case "/network-volumes/vol-nl":
+		switch {
+		case r.Method == "GET" && r.URL.Path == "/network-volumes/vol-nl":
 			mu.Lock()
 			volumeLookups++
 			mu.Unlock()
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"id": "vol-nl", "name": "weights", "size": 300, "dataCenter": "EU-NL-1", "type": "STANDARD",
 			})
-		case "/catalog/gpus":
+		case r.Method == "GET" && r.URL.Path == "/catalog/gpus":
 			query := r.URL.Query()
 			if query.Get("include") != "AVAILABILITY" || query.Get("product") != "POD" || query.Get("cloud") != "SECURE" || query.Get("minCudaVersion") != "13.0" {
 				t.Errorf("unexpected catalog query: %s", r.URL.RawQuery)
@@ -768,7 +967,8 @@ func TestRunPodCatalogAndErrorFormat(t *testing.T) {
 				},
 			})
 		default:
-			w.WriteHeader(http.StatusNotFound)
+			t.Errorf("unexpected catalog request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusMethodNotAllowed)
 		}
 	})
 
@@ -892,52 +1092,118 @@ func TestRunPodCatalogAndErrorFormat(t *testing.T) {
 }
 
 func TestRunPodCorrectnessRegressions(t *testing.T) {
-	t.Run("R1 5xx on create keeps linkage and does not create duplicate pod on next GPU", func(t *testing.T) {
+	t.Run("R1 5xx on create keeps linkage without duplicate pod, while 4xx tries next GPU", func(t *testing.T) {
 		isolateTestGlobals(t)
 
-		var createHits atomic.Int32
-		p, _ := newTestRunPodProvider(t, func(w http.ResponseWriter, r *http.Request) {
-			switch {
-			case r.Method == "GET" && r.URL.Path == "/catalog/gpus":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"gpus": []map[string]any{
-						{"id": "NVIDIA B300 SXM6 AC", "name": "B300", "manufacturer": "NVIDIA", "memory": 288, "secure": true, "price": map[string]any{"secure": 10.49}, "maxCount": map[string]any{"secure": 8}, "availability": "HIGH"},
-						{"id": "NVIDIA B200", "name": "B200", "manufacturer": "NVIDIA", "memory": 180, "secure": true, "price": map[string]any{"secure": 8.99}, "maxCount": map[string]any{"secure": 8}, "availability": "HIGH"},
-					},
-				})
-			case r.Method == "POST" && r.URL.Path == "/pods":
-				createHits.Add(1)
-				w.WriteHeader(http.StatusBadGateway)
-				_, _ = w.Write([]byte("upstream timeout after pod created"))
-			default:
-				w.WriteHeader(http.StatusNotFound)
+		t.Run("502 unknown outcome", func(t *testing.T) {
+			var createHits atomic.Int32
+			p, _ := newTestRunPodProvider(t, func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == "GET" && r.URL.Path == "/catalog/gpus":
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"gpus": []map[string]any{
+							{"id": "NVIDIA B300 SXM6 AC", "name": "B300", "manufacturer": "NVIDIA", "memory": 288, "secure": true, "price": map[string]any{"secure": 10.49}, "maxCount": map[string]any{"secure": 8}, "availability": "HIGH"},
+							{"id": "NVIDIA B200", "name": "B200", "manufacturer": "NVIDIA", "memory": 180, "secure": true, "price": map[string]any{"secure": 8.99}, "maxCount": map[string]any{"secure": 8}, "availability": "HIGH"},
+						},
+					})
+				case r.Method == "POST" && r.URL.Path == "/pods":
+					createHits.Add(1)
+					w.WriteHeader(http.StatusBadGateway)
+					_, _ = w.Write([]byte("upstream timeout after pod created"))
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			})
+			registerProvider(p)
+
+			s := newTestStore(t)
+			modelStore = s
+			m := &Model{ID: "m1", Provider: providerRunPod, HFRepo: "O/M", GPUs: []string{"1xNVIDIA B300 SXM6 AC", "2xNVIDIA B200"}, Context: 32768, DiskGB: 100}
+			m.normalize()
+			if err := s.add(m); err != nil {
+				t.Fatal(err)
+			}
+
+			_, err := ensureRunning("", "m1")
+			if err == nil || !strings.HasPrefix(err.Error(), "runpod 502: ") {
+				t.Fatalf("ensureRunning err=%v want runpod 502", err)
+			}
+			var httpErr *providerHTTPError
+			if errors.As(err, &httpErr) {
+				t.Errorf("502 create must not return providerHTTPError (unknown outcome)")
+			}
+			if createHits.Load() != 1 {
+				t.Fatalf("POST /pods hits=%d want 1", createHits.Load())
+			}
+			saved, _ := s.get("m1")
+			if saved.DeployName == "" || saved.EndpointKey == "" {
+				t.Fatalf("linkage dropped on 502 create: %+v", saved)
 			}
 		})
-		registerProvider(p)
 
-		s := newTestStore(t)
-		modelStore = s
-		m := &Model{ID: "m1", Provider: providerRunPod, HFRepo: "O/M", GPUs: []string{"1xNVIDIA B300 SXM6 AC", "2xNVIDIA B200"}, Context: 32768, DiskGB: 100}
-		m.normalize()
-		if err := s.add(m); err != nil {
-			t.Fatal(err)
-		}
+		t.Run("400 definite rejection moves to next GPU", func(t *testing.T) {
+			var (
+				mu          sync.Mutex
+				createdGPUs []string
+			)
+			p, _ := newTestRunPodProvider(t, func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == "GET" && r.URL.Path == "/catalog/gpus":
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"gpus": []map[string]any{
+							{"id": "NVIDIA B300 SXM6 AC", "name": "B300", "manufacturer": "NVIDIA", "memory": 288, "secure": true, "price": map[string]any{"secure": 10.49}, "maxCount": map[string]any{"secure": 8}, "availability": "HIGH"},
+							{"id": "NVIDIA B200", "name": "B200", "manufacturer": "NVIDIA", "memory": 180, "secure": true, "price": map[string]any{"secure": 8.99}, "maxCount": map[string]any{"secure": 8}, "availability": "HIGH"},
+						},
+					})
+				case r.Method == "GET" && r.URL.Path == "/pods":
+					_ = json.NewEncoder(w).Encode(map[string]any{"pods": []any{}, "pagination": map[string]any{"hasNextPage": false}})
+				case r.Method == "POST" && r.URL.Path == "/pods":
+					var body map[string]any
+					_ = json.NewDecoder(r.Body).Decode(&body)
+					gpuObj := body["gpu"].(map[string]any)
+					gpuID := gpuObj["id"].(string)
+					mu.Lock()
+					createdGPUs = append(createdGPUs, gpuID)
+					mu.Unlock()
+					if gpuID == "NVIDIA B300 SXM6 AC" {
+						w.WriteHeader(http.StatusBadRequest)
+						_, _ = w.Write([]byte("no capacity for B300"))
+						return
+					}
+					w.WriteHeader(http.StatusCreated)
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"id":     "pod-fallback",
+						"name":   body["name"],
+						"status": "PROVISIONING",
+						"gpu":    map[string]any{"id": gpuID, "count": gpuObj["count"]},
+					})
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			})
+			registerProvider(p)
 
-		_, err := ensureRunning("", "m1")
-		if err == nil || !strings.HasPrefix(err.Error(), "runpod 502: ") {
-			t.Fatalf("ensureRunning err=%v want runpod 502", err)
-		}
-		var httpErr *providerHTTPError
-		if errors.As(err, &httpErr) {
-			t.Errorf("502 create must not return providerHTTPError (unknown outcome)")
-		}
-		if createHits.Load() != 1 {
-			t.Fatalf("POST /pods hits=%d want 1", createHits.Load())
-		}
-		saved, _ := s.get("m1")
-		if saved.DeployName == "" || saved.EndpointKey == "" {
-			t.Fatalf("linkage dropped on 502 create: %+v", saved)
-		}
+			s := newTestStore(t)
+			modelStore = s
+			m := &Model{ID: "m1", Provider: providerRunPod, HFRepo: "O/M", GPUs: []string{"1xNVIDIA B300 SXM6 AC", "2xNVIDIA B200"}, Context: 32768, DiskGB: 100}
+			m.normalize()
+			if err := s.add(m); err != nil {
+				t.Fatal(err)
+			}
+
+			status, err := ensureRunning("", "m1")
+			if err != nil || status != "deploying" {
+				t.Fatalf("ensureRunning=(%q,%v) want (deploying,nil)", status, err)
+			}
+			wantGPUs := []string{"NVIDIA B300 SXM6 AC", "NVIDIA B200"}
+			if !slices.Equal(createdGPUs, wantGPUs) {
+				t.Errorf("createdGPUs=%v want %v", createdGPUs, wantGPUs)
+			}
+			saved, _ := s.get("m1")
+			if saved.DeployID != "pod-fallback" {
+				t.Errorf("saved=%+v want pod-fallback", saved)
+			}
+		})
 	})
 
 	t.Run("R2 cached readiness skips pod GET across repeated ensureRunning calls", func(t *testing.T) {
@@ -945,11 +1211,11 @@ func TestRunPodCorrectnessRegressions(t *testing.T) {
 
 		var podGets, probeHits atomic.Int32
 		p, _ := newTestRunPodProvider(t, func(w http.ResponseWriter, r *http.Request) {
-			switch r.URL.Path {
-			case "/pods/pod-1":
+			switch {
+			case r.Method == "GET" && r.URL.Path == "/pods/pod-1":
 				podGets.Add(1)
 				_ = json.NewEncoder(w).Encode(map[string]any{"id": "pod-1", "name": "m1-a", "status": "RUNNING"})
-			case "/proxy/pod-1/8000/v1/models":
+			case r.Method == "GET" && r.URL.Path == "/proxy/pod-1/8000/v1/models":
 				probeHits.Add(1)
 				w.WriteHeader(http.StatusOK)
 			default:
@@ -985,7 +1251,7 @@ func TestRunPodCorrectnessRegressions(t *testing.T) {
 			switch {
 			case r.URL.Path == "/pods/pod-1" && r.Method == "GET":
 				_ = json.NewEncoder(w).Encode(map[string]any{"id": "pod-1", "name": "m1-a", "status": "RUNNING"})
-			case r.URL.Path == "/proxy/pod-1/8000/v1/models":
+			case r.URL.Path == "/proxy/pod-1/8000/v1/models" && r.Method == "GET":
 				w.WriteHeader(http.StatusOK)
 			case r.URL.Path == "/pods" && r.Method == "POST":
 				w.WriteHeader(http.StatusCreated)
@@ -994,7 +1260,7 @@ func TestRunPodCorrectnessRegressions(t *testing.T) {
 				_ = json.NewEncoder(w).Encode(map[string]any{"id": "pod-1", "status": "STARTING"})
 			case r.URL.Path == "/pods/pod-1" && r.Method == "DELETE":
 				w.WriteHeader(http.StatusNoContent)
-			case r.URL.Path == "/catalog/gpus":
+			case r.URL.Path == "/catalog/gpus" && r.Method == "GET":
 				_ = json.NewEncoder(w).Encode(map[string]any{"gpus": []any{}})
 			default:
 				w.WriteHeader(http.StatusNotFound)
@@ -1008,15 +1274,27 @@ func TestRunPodCorrectnessRegressions(t *testing.T) {
 		}
 
 		m := &Model{ID: "m1", Provider: providerRunPod, HFRepo: "O/M", DiskGB: 100, DeployID: "pod-1", DeployName: "m1-a", EndpointKey: "ep-secret-cb"}
-		_, _ = p.status("cb-inbound-1", []*Model{m})
-		_, _ = p.create("cb-inbound-1", m, "1xNVIDIA B300 SXM6 AC")
-		_ = p.start("cb-inbound-1", m, &deployment{ID: "pod-1"})
-		_ = p.stop("cb-inbound-1", m, &deployment{ID: "pod-1"})
-		_ = p.remove("cb-inbound-1", m, "pod-1")
-		_, _ = p.gpus("cb-inbound-1", nil, true)
+		if _, err := p.status("cb-inbound-1", []*Model{m}); err != nil {
+			t.Fatalf("status: %v", err)
+		}
+		if _, err := p.create("cb-inbound-1", m, "1xNVIDIA B300 SXM6 AC"); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		if err := p.start("cb-inbound-1", m, &deployment{ID: "pod-1"}); err != nil {
+			t.Fatalf("start: %v", err)
+		}
+		if err := p.stop("cb-inbound-1", m, &deployment{ID: "pod-1"}); err != nil {
+			t.Fatalf("stop: %v", err)
+		}
+		if err := p.remove("cb-inbound-1", m, "pod-1"); err != nil {
+			t.Fatalf("remove: %v", err)
+		}
+		if _, err := p.gpus("cb-inbound-1", nil, true); err != nil {
+			t.Fatalf("gpus: %v", err)
+		}
 
-		if len(callbackIDs) == 0 {
-			t.Fatal("expected HTTP calls")
+		if len(callbackIDs) != 10 {
+			t.Fatalf("expected 10 HTTP calls (status, probe, create, start, stop, remove, 4 catalog counts), got %d", len(callbackIDs))
 		}
 		for i, id := range callbackIDs {
 			if id != "" {
@@ -1025,12 +1303,26 @@ func TestRunPodCorrectnessRegressions(t *testing.T) {
 		}
 	})
 
-	t.Run("R4 409, 429, and 5xx on start keep stopped pod and mark no GPU failed", func(t *testing.T) {
+	t.Run("R4 409, 429, 5xx keep stopped pod while 400 replaces on same GPU without marking GPU failed", func(t *testing.T) {
 		isolateTestGlobals(t)
 
-		for _, code := range []int{http.StatusConflict, http.StatusTooManyRequests, http.StatusServiceUnavailable} {
-			t.Run(strconv.Itoa(code), func(t *testing.T) {
-				var deleted, created atomic.Int32
+		cases := []struct {
+			name        string
+			code        int
+			wantReplace bool
+		}{
+			{"400 replaces on same GPU", http.StatusBadRequest, true},
+			{"409 keeps pod", http.StatusConflict, false},
+			{"429 keeps pod", http.StatusTooManyRequests, false},
+			{"503 keeps pod", http.StatusServiceUnavailable, false},
+		}
+		for _, testCase := range cases {
+			t.Run(testCase.name, func(t *testing.T) {
+				var (
+					deleted, created atomic.Int32
+					mu               sync.Mutex
+					createdGPUID     string
+				)
 				p, _ := newTestRunPodProvider(t, func(w http.ResponseWriter, r *http.Request) {
 					switch {
 					case r.Method == "GET" && r.URL.Path == "/pods/pod-1":
@@ -1043,15 +1335,21 @@ func TestRunPodCorrectnessRegressions(t *testing.T) {
 							},
 						})
 					case r.Method == "POST" && r.URL.Path == "/pods/pod-1/action":
-						w.WriteHeader(code)
-						_, _ = w.Write([]byte("temporary start error"))
-					case r.Method == "DELETE":
+						w.WriteHeader(testCase.code)
+						_, _ = w.Write([]byte("start error"))
+					case r.Method == "DELETE" && r.URL.Path == "/pods/pod-1":
 						deleted.Add(1)
 						w.WriteHeader(http.StatusNoContent)
 					case r.Method == "POST" && r.URL.Path == "/pods":
+						var body map[string]any
+						_ = json.NewDecoder(r.Body).Decode(&body)
+						gpuObj := body["gpu"].(map[string]any)
+						mu.Lock()
+						createdGPUID = gpuObj["id"].(string)
+						mu.Unlock()
 						created.Add(1)
 						w.WriteHeader(http.StatusCreated)
-						_ = json.NewEncoder(w).Encode(map[string]any{"id": "pod-2", "name": "m1-b", "status": "PROVISIONING"})
+						_ = json.NewEncoder(w).Encode(map[string]any{"id": "pod-2", "name": body["name"], "status": "PROVISIONING", "gpu": gpuObj})
 					default:
 						w.WriteHeader(http.StatusNotFound)
 					}
@@ -1070,13 +1368,22 @@ func TestRunPodCorrectnessRegressions(t *testing.T) {
 					t.Fatal(err)
 				}
 
-				_, err := ensureRunning("", "m1")
-				wantPrefix := "runpod " + strconv.Itoa(code) + ": "
-				if err == nil || !strings.HasPrefix(err.Error(), wantPrefix) {
-					t.Fatalf("ensureRunning err=%v want prefix %q", err, wantPrefix)
-				}
-				if deleted.Load() != 0 || created.Load() != 0 {
-					t.Errorf("deleted=%d created=%d want 0, 0", deleted.Load(), created.Load())
+				status, err := ensureRunning("", "m1")
+				if testCase.wantReplace {
+					if err != nil || status != "deploying" {
+						t.Fatalf("400 start ensureRunning=(%q,%v) want (deploying,nil)", status, err)
+					}
+					if deleted.Load() != 1 || created.Load() != 1 || createdGPUID != "NVIDIA B300 SXM6 AC" {
+						t.Errorf("400 start replace: deleted=%d created=%d gpu=%q want 1, 1, NVIDIA B300 SXM6 AC", deleted.Load(), created.Load(), createdGPUID)
+					}
+				} else {
+					wantPrefix := "runpod " + strconv.Itoa(testCase.code) + ": "
+					if err == nil || !strings.HasPrefix(err.Error(), wantPrefix) {
+						t.Fatalf("ensureRunning err=%v want prefix %q", err, wantPrefix)
+					}
+					if deleted.Load() != 0 || created.Load() != 0 {
+						t.Errorf("deleted=%d created=%d want 0, 0", deleted.Load(), created.Load())
+					}
 				}
 				if s.recentlyFailed("m1", time.Now().Unix())["1xNVIDIA B300 SXM6 AC"] {
 					t.Error("GPU should not be marked failed")
@@ -1090,10 +1397,10 @@ func TestRunPodCorrectnessRegressions(t *testing.T) {
 
 		var probeHits atomic.Int32
 		p, _ := newTestRunPodProvider(t, func(w http.ResponseWriter, r *http.Request) {
-			switch r.URL.Path {
-			case "/pods/pod-1":
+			switch {
+			case r.Method == "GET" && r.URL.Path == "/pods/pod-1":
 				_ = json.NewEncoder(w).Encode(map[string]any{"id": "pod-1", "name": "m1-a", "status": "RUNNING"})
-			case "/proxy/pod-1/8000/v1/models":
+			case r.Method == "GET" && r.URL.Path == "/proxy/pod-1/8000/v1/models":
 				probeHits.Add(1)
 				w.WriteHeader(http.StatusBadGateway)
 			default:

@@ -301,6 +301,9 @@ func TestDashboardStatus(t *testing.T) {
 	if dashboardStatus(&deployment{Status: "downloading"}) != "downloading" {
 		t.Error("downloading mismatch")
 	}
+	if dashboardStatus(&deployment{Status: "stopping"}) != "stopping" {
+		t.Error("stopping mismatch")
+	}
 }
 
 func TestRewriteModel(t *testing.T) {
@@ -365,6 +368,7 @@ func TestMatchDIDeployment(t *testing.T) {
 		{DeployID: "DEP-DEL", ModelName: "Pandoks/deleted-m", Status: "deleted"},
 		{DeployID: "DEP-DELING", ModelName: "Pandoks/deleting-m", Status: "deleting"},
 		{DeployID: "DEP-FOREIGN", ModelName: "other/flash", Status: "running"},
+		{DeployID: "DEP-FOREIGN-ONLY", ModelName: "other/only-foreign", Status: "running"},
 	}
 
 	cases := []struct {
@@ -372,10 +376,11 @@ func TestMatchDIDeployment(t *testing.T) {
 		model  *Model
 		wantID string
 	}{
-		{"exact deploy id", &Model{ID: "flash", DeployID: "DEP1", DeployName: "Pandoks/flash"}, "DEP1"},
+		{"exact deploy id with non-matching name", &Model{ID: "flash", DeployID: "DEP1", DeployName: "Pandoks/unrelated"}, "DEP1"},
+		{"exact deploy id with empty name", &Model{ID: "flash", DeployID: "DEP1"}, "DEP1"},
 		{"exact owner-prefixed name with stale id", &Model{ID: "flash", DeployID: "stale", DeployName: "Pandoks/flash"}, "DEP1"},
 		{"bare pre-create name matches owner-prefixed listing", &Model{ID: "flash", DeployName: "flash-tpc43r"}, "DEP2"},
-		{"owner-prefixed name rejects foreign owner", &Model{ID: "flash", DeployID: "stale", DeployName: "Pandoks/other-name"}, ""},
+		{"owner-prefixed name rejects foreign owner with same bare name", &Model{ID: "only-foreign", DeployID: "stale", DeployName: "Pandoks/only-foreign"}, ""},
 		{"unprovisioned model rejects foreign suffix", &Model{ID: "flash"}, ""},
 		{"stale id and name reject foreign suffix", &Model{ID: "flash", DeployID: "stale", DeployName: "Pandoks/missing"}, ""},
 		{"deleted status ignored", &Model{ID: "m", DeployID: "DEP-DEL", DeployName: "Pandoks/deleted-m"}, ""},
