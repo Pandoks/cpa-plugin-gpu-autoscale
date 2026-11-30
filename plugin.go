@@ -13,7 +13,7 @@ import (
 func dispatch(method string, req []byte) (out []byte) {
 	defer func() {
 		if v := recover(); v != nil {
-			hostLog("warn", fmt.Sprintf("deepinfra-autoscale: recovered from a panic in %s: %v", method, v))
+			hostLog("warn", fmt.Sprintf("gpu-autoscale: recovered from a panic in %s: %v", method, v))
 			out = errorEnvelope("panic", fmt.Sprintf("%v", v))
 		}
 	}()
@@ -78,10 +78,10 @@ func registration() map[string]any {
 	return map[string]any{
 		"schema_version": pluginabi.SchemaVersion,
 		"metadata": pluginapi.Metadata{
-			Name:             "deepinfra-autoscale",
+			Name:             "GPU Autoscale",
 			Version:          strings.TrimPrefix(version, "v"), // the panel prefixes its own "v"
 			Author:           "Pandoks",
-			GitHubRepository: "https://github.com/Pandoks/cpa-plugin-deepinfra-autoscale",
+			GitHubRepository: "https://github.com/Pandoks/cpa-plugin-gpu-autoscale",
 		},
 		"capabilities": capabilities{
 			ModelProvider:         true,
@@ -115,7 +115,7 @@ func envelope(result any, err error) []byte {
 		err = errMarshal
 	}
 	if err != nil {
-		return errorEnvelope("deepinfra_autoscale", err.Error())
+		return errorEnvelope("gpu_autoscale", err.Error())
 	}
 	out, _ := json.Marshal(pluginabi.Envelope{OK: true, Result: raw})
 	return out

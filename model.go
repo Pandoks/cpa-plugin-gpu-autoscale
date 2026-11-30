@@ -218,7 +218,7 @@ func (s *store) load(path string) {
 	}
 	var persisted []*Model
 	if err := json.Unmarshal(data, &persisted); err != nil {
-		hostLog("warn", fmt.Sprintf("deepinfra-autoscale: state file %s is corrupt, ignoring: %v", path, err))
+		hostLog("warn", fmt.Sprintf("gpu-autoscale: state file %s is corrupt, ignoring: %v", path, err))
 		return
 	}
 	s.models = make(map[string]*Model, len(persisted))
@@ -329,7 +329,7 @@ func (s *store) remove(id string) (*Model, bool) {
 	delete(s.failedGPUs, id)
 	delete(s.provisionErr, id)
 	if err := s.saveLocked(); err != nil {
-		hostLog("error", fmt.Sprintf("deepinfra-autoscale: persist after remove %s: %v", id, err))
+		hostLog("error", fmt.Sprintf("gpu-autoscale: persist after remove %s: %v", id, err))
 	}
 	return m, true
 }
@@ -343,7 +343,7 @@ func (s *store) setDeployment(id, deployID, deepInfraName, gpu string) {
 		m.DeepInfraName = deepInfraName
 		m.GPU = gpu
 		if err := s.saveLocked(); err != nil {
-			hostLog("error", fmt.Sprintf("deepinfra-autoscale: persist deploy linkage %s: %v", id, err))
+			hostLog("error", fmt.Sprintf("gpu-autoscale: persist deploy linkage %s: %v", id, err))
 		}
 	}
 }

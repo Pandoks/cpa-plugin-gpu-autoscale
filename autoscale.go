@@ -113,7 +113,7 @@ func transition(callbackID string, m *Model, dep *diDeployment, now int64) (stri
 				modelStore.markRunning(m.ID, now)
 				return "deploying", nil
 			}
-			hostLog("warn", fmt.Sprintf("deepinfra-autoscale: start %s on %s failed: %v", m.ID, m.GPU, startErr))
+			hostLog("warn", fmt.Sprintf("gpu-autoscale: start %s on %s failed: %v", m.ID, m.GPU, startErr))
 			modelStore.markGPUFailed(m.ID, m.GPU, now)
 			if gpus = gpus[1:]; len(gpus) == 0 {
 				return "", noGPUError(m, now)
@@ -158,7 +158,7 @@ func createOn(callbackID string, m *Model, gpus []string, now int64) (string, er
 	for _, gpu := range gpus {
 		created, err := diCreate(callbackID, m, gpu)
 		if err != nil {
-			hostLog("warn", fmt.Sprintf("deepinfra-autoscale: create %s on %s failed: %v", m.ID, gpu, err))
+			hostLog("warn", fmt.Sprintf("gpu-autoscale: create %s on %s failed: %v", m.ID, gpu, err))
 			rejected = append(rejected, gpu+": "+err.Error())
 			continue
 		}
@@ -172,7 +172,7 @@ func createOn(callbackID string, m *Model, gpus []string, now int64) (string, er
 // failedOn records that a model's deployment failed to start on its GPU.
 func failedOn(m *Model, dep *diDeployment, now int64) {
 	modelStore.markGPUFailed(m.ID, m.GPU, now)
-	hostLog("warn", fmt.Sprintf("deepinfra-autoscale: %s failed on %s (%s); trying its next GPU", m.ID, m.GPU, dep.FailReason))
+	hostLog("warn", fmt.Sprintf("gpu-autoscale: %s failed on %s (%s); trying its next GPU", m.ID, m.GPU, dep.FailReason))
 }
 
 func noGPUError(m *Model, now int64) error {
@@ -311,7 +311,7 @@ const stuckProvisionLimit = int64(2 * 60 * 60)
 func runIdleSweep() {
 	defer func() {
 		if v := recover(); v != nil {
-			hostLog("warn", fmt.Sprintf("deepinfra-autoscale: idle sweep panic: %v", v))
+			hostLog("warn", fmt.Sprintf("gpu-autoscale: idle sweep panic: %v", v))
 		}
 	}()
 
@@ -348,7 +348,7 @@ func runIdleSweep() {
 		// A model in use whose GPU failed moves down its GPU list without waiting for a request.
 		if (dep.Status == "failed" || dep.startFailed(runStart)) && lastUsed > 0 && now-lastUsed <= idleCutoff {
 			if _, err := ensureRunningLocked("", m.ID); err != nil {
-				hostLog("warn", fmt.Sprintf("deepinfra-autoscale: provision %s: %v", m.ID, err))
+				hostLog("warn", fmt.Sprintf("gpu-autoscale: provision %s: %v", m.ID, err))
 			}
 			continue
 		}
@@ -398,7 +398,7 @@ func deleteStuck(id, deployID string) {
 	if err := diDelete("", deployID); err == nil {
 		modelStore.setDeployment(id, "", "", "") // unlink, so a later diFind can't re-link the deleted deployment
 		modelStore.clearRunning(id)
-		hostLog("warn", fmt.Sprintf("deepinfra-autoscale: deleted %s, stuck %s for over 2h", id, dep.Status))
+		hostLog("warn", fmt.Sprintf("gpu-autoscale: deleted %s, stuck %s for over 2h", id, dep.Status))
 	}
 }
 
@@ -419,18 +419,18 @@ func stopIdle(id, deployID string, idleCutoff int64) {
 		return // a wake landed; leave it running
 	}
 	if err := diStop("", deployID); err != nil {
-		hostLog("warn", fmt.Sprintf("deepinfra-autoscale: stop %s failed: %v", id, err))
+		hostLog("warn", fmt.Sprintf("gpu-autoscale: stop %s failed: %v", id, err))
 		return
 	}
 	modelStore.clearRunning(id)
-	hostLog("info", fmt.Sprintf("deepinfra-autoscale: stopped %s (idle)", id))
+	hostLog("info", fmt.Sprintf("gpu-autoscale: stopped %s (idle)", id))
 }
 
 // sweepFallback runs when /deploy/list is unavailable: stop every believed-running, idle model by
 // its recorded deploy id, so a listing outage cannot keep GPUs billing. diStop on an
 // already-stopped deployment just errors and is ignored.
 func sweepFallback(models []*Model, now, idleCutoff int64) {
-	hostLog("warn", "deepinfra-autoscale: deploy/list failed; stopping idle models by recorded deploy id")
+	hostLog("warn", "gpu-autoscale: deploy/list failed; stopping idle models by recorded deploy id")
 	for _, m := range models {
 		if m.DeployID == "" {
 			continue

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>DeepInfra Autoscale</title>
+<title>GPU Autoscale</title>
 <script>
 // Before first paint: the embedded class and the theme, so the page never shows the wrong palette or layout.
 (function () {
@@ -221,7 +221,7 @@
 <main class="wrap">
   <div class="app">
     <div class="bar">
-      <h1>DeepInfra Autoscale</h1>
+      <h1>GPU Autoscale</h1>
       <span class="grow"></span>
       <span class="cost sub" id="cost" hidden></span>
       <span class="rel" id="gearbox" style="visibility:hidden">
@@ -303,8 +303,8 @@
 <script>
 (function () {
   "use strict";
-  var API = "/v0/management/deepinfra-autoscale";
-  var CONFIG = "/v8/management/config/plugins/configs/deepinfra-autoscale", CONFIG_ALL = "/v8/management/config";
+  var API = "/v0/management/gpu-autoscale";
+  var CONFIG = "/v8/management/config/plugins/configs/gpu-autoscale", CONFIG_ALL = "/v8/management/config";
   var KEY_NAME = "cpa_mgmt_key", REJECTED_NAME = "cpa_mgmt_key_rejected";
   var STARTING = /^(deploying|downloading|initializing)$/;
   var STAGE = { deploying: "Deploying", downloading: "Downloading", initializing: "Loading" };
@@ -552,7 +552,7 @@
   // syncModels makes CPA reload its config, which re-pulls the models into /v1/models (Claude Code's
   // /model picker), by writing a changing nonce under this plugin's config. Best-effort.
   function syncModels() {
-    return request(CONFIG_ALL, "PATCH", { plugins: { configs: { "deepinfra-autoscale": { "sync-nonce": Date.now() } } } })
+    return request(CONFIG_ALL, "PATCH", { plugins: { configs: { "gpu-autoscale": { "sync-nonce": Date.now() } } } })
       .then(function () { return ""; }, function (e) { return e.message; });
   }
 

@@ -1,4 +1,4 @@
-module github.com/Pandoks/cpa-plugin-deepinfra-autoscale
+module github.com/Pandoks/cpa-plugin-gpu-autoscale
 
 go 1.27.0
 

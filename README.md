@@ -1,4 +1,4 @@
-# cpa-plugin-deepinfra-autoscale
+# cpa-plugin-gpu-autoscale
 
 A [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) plugin that serves your **own
 Hugging Face weights** on [DeepInfra](https://deepinfra.com) dedicated deployments and autoscales
@@ -34,11 +34,11 @@ CLIProxyAPI restart (which also re-adopts any still-running deployment so it is 
 Everything is done in the CLIProxyAPI management panel; no file edits.
 
 1. **Config Panel → Advanced & Experimental → Plugins → Third-party Plugin Sources**: add
-   `https://raw.githubusercontent.com/Pandoks/cpa-plugin-deepinfra-autoscale/main/registry.json`
+   `https://raw.githubusercontent.com/Pandoks/cpa-plugin-gpu-autoscale/main/registry.json`
    and save.
-2. **Plugin Store**: search `deepinfra`, click **Install**, and confirm. It downloads the `.so` from
+2. **Plugin Store**: search `gpu-autoscale`, click **Install**, and confirm. It downloads the `.so` from
    the latest GitHub Release and loads it without a restart.
-3. **PLUGINS → DeepInfra Autoscale** in the sidebar: paste your DeepInfra API key under
+3. **PLUGINS → GPU Autoscale** in the sidebar: paste your DeepInfra API key under
    the gear (Settings) and add models. The page uses your panel login if you ticked **Remember password**;
    otherwise it asks for the management key once.
 
@@ -47,7 +47,7 @@ The API key is stored in `deepinfra-autoscale.key` (mode 0600) next to the state
 
 ## Install manually
 
-Drop the built library at `<plugins.dir>/linux/amd64/deepinfra-autoscale.so` and enable it in
+Drop the built library at `<plugins.dir>/linux/amd64/gpu-autoscale.so` and enable it in
 `config.yaml`:
 
 ```yaml
@@ -55,25 +55,25 @@ plugins:
   enabled: true
   dir: "~/.cli-proxy-api/plugins"
   configs:
-    deepinfra-autoscale:
+    gpu-autoscale:
       enabled: true
       priority: 1
       idle-minutes: 30                 # scale to zero after this many idle minutes (default 30)
       state-file: "~/.cli-proxy-api/deepinfra-autoscale-state.json"
 ```
 
-`make build` produces `dist/deepinfra-autoscale.$(EXT)`.
+`make build` produces `dist/gpu-autoscale.$(EXT)`.
 
 ## Dashboard
 
-- UI (no auth): `GET /v0/resource/plugins/deepinfra-autoscale/dashboard`
+- UI (no auth): `GET /v0/resource/plugins/gpu-autoscale/dashboard`
 - JSON API (management-authenticated, `Authorization: Bearer <management secret-key>`):
-  - `GET /v0/management/deepinfra-autoscale/models` — list models, GPU catalog + prices, idle window
+  - `GET /v0/management/gpu-autoscale/models` — list models, GPU catalog + prices, idle window
   - `POST .../models` — add `{id, hf_repo, revision?, gpus, context, quantization?, tool_parser?, reasoning_parser?, enable_thinking?, generation_config?, speculative_config?, loop_guard?, max_input_tokens?}`
   - `PUT .../models` — edit a model; same body as add, `id` picks the model
   - `DELETE .../models?id=<id>` — remove and tear down
   - `POST .../models/wake?id=<id>` / `.../models/sleep?id=<id>` — manual start / scale-to-zero
-  - `PUT /v0/management/deepinfra-autoscale/api-key` — set the DeepInfra API key `{api_key}`
+  - `PUT /v0/management/gpu-autoscale/api-key` — set the DeepInfra API key `{api_key}`
 
 `generation_config` sets the deployment's default sampling through vLLM's `--override-generation-config`,
 e.g. `{"presence_penalty":1.5}`. Claude Code sends no sampling fields, so this is how you tune it for

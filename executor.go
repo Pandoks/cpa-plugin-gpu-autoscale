@@ -85,7 +85,7 @@ func prepareUpstream(r *executorRequest) (url string, headers map[string][]strin
 		id = normalizeModelID(r.Alias())
 	}
 	if id == "" || !modelStore.has(id) {
-		return "", nil, nil, "", errorEnvelopeStatus("unknown_model", fmt.Sprintf("model %q is not managed by deepinfra-autoscale", id), http.StatusNotFound)
+		return "", nil, nil, "", errorEnvelopeStatus("unknown_model", fmt.Sprintf("model %q is not managed by gpu-autoscale", id), http.StatusNotFound)
 	}
 	if m, ok := modelStore.get(id); ok && isAnthropic(r) && m.MaxInputTokens > 0 {
 		n := estimateTokens(r.Payload)
@@ -289,7 +289,7 @@ func handleExecutorExecuteStream(req []byte) []byte {
 func pumpStream(hostStream, downstream string) {
 	defer func() {
 		if v := recover(); v != nil {
-			hostLog("warn", fmt.Sprintf("deepinfra-autoscale: stream pump panic: %v", v))
+			hostLog("warn", fmt.Sprintf("gpu-autoscale: stream pump panic: %v", v))
 			httpStreamClose(hostStream)
 			streamClose(downstream, "stream pump panic")
 		}
@@ -340,7 +340,7 @@ func drainStreamError(hostStream string) string {
 
 func handleExecutorCountTokens(req []byte) []byte {
 	// DeepInfra's chat endpoints expose no token-count API; let the host fall back.
-	return errorEnvelope("unsupported", "count_tokens is not supported by deepinfra-autoscale")
+	return errorEnvelope("unsupported", "count_tokens is not supported by gpu-autoscale")
 }
 
 // --- helpers ---

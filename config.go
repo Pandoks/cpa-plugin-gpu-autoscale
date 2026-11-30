@@ -10,7 +10,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// pluginConfig is the plugin's own config block under plugins.configs.deepinfra-autoscale,
+// pluginConfig is the plugin's own config block under plugins.configs.gpu-autoscale,
 // delivered as base64 YAML in every plugin.register / plugin.reconfigure call.
 type pluginConfig struct {
 	IdleMinutes int    `yaml:"idle-minutes"`

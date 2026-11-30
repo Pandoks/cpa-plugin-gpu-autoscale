@@ -13,7 +13,7 @@ import (
 //go:embed dashboard.html
 var dashboardHTML []byte
 
-const pluginID = "deepinfra-autoscale"
+const pluginID = "gpu-autoscale"
 
 // handleManagementRegister declares the JSON API routes (authenticated, under /v0/management/)
 // and the HTML dashboard resource (unauthenticated GET, under /v0/resource/plugins/<id>/).
@@ -29,7 +29,7 @@ func handleManagementRegister() []byte {
 			{Method: "PUT", Path: "/" + pluginID + "/api-key", Description: "Set the DeepInfra API key"},
 		},
 		Resources: []pluginapi.ResourceRoute{
-			{Path: "/dashboard", Menu: "DeepInfra Autoscale", Description: "Model dashboard"},
+			{Path: "/dashboard", Menu: "GPU Autoscale", Description: "Model dashboard"},
 		},
 	}
 	return envelope(resp, nil)
