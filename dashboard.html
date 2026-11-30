@@ -127,14 +127,14 @@
   .menu button:hover { background: var(--hover); }
   .menu button:focus-visible { background: var(--hover); outline: 2px solid var(--text); outline-offset: -2px; }
   .menu .danger { color: var(--err); } .menu hr { border: 0; border-top: 1px solid var(--border); margin: 4px 0; }
-  .pop { position: absolute; z-index: 10; right: 0; top: calc(100% + 6px); width: 400px; max-width: calc(100vw - 16px); max-height: calc(100vh - 96px); overflow-y: auto; padding: 12px; display: grid; grid-template-columns: 1fr 140px; gap: 10px 12px; align-items: center; }
+  .pop { position: absolute; z-index: 10; right: 0; top: calc(100% + 6px); width: 400px; max-width: calc(100vw - 16px); max-height: calc(100vh - 96px); overflow-y: auto; padding: 12px; display: grid; grid-template-columns: minmax(0, 1fr) 140px; gap: 10px 12px; align-items: center; }
   .pop .msg, .pop .pop-wide, .pop hr { grid-column: 1 / -1; }
   .pop hr { border: 0; border-top: 1px solid var(--border); margin: 2px 0; }
-  .pop-wide { display: grid; gap: 6px; }
-  .pop-row { display: flex; align-items: center; gap: 8px; }
+  .pop-wide { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
+  .pop-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
   .pop-row > div { flex: 1; min-width: 0; }
   .pop-row > .btn { flex: 0 0 auto; height: 28px; }
-  .pop > div { min-width: 0; } .pop .sub { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } /* a status can't push the controls; whole in its tooltip */
+  .pop > div { min-width: 0; } .pop .sub { overflow-wrap: anywhere; }
   .pop:has(> .msg:empty) { padding-bottom: 2px; }
   .msg { font-size: 12px; } .msg.err { color: var(--err); } .msg.warn { color: var(--warn); }
 
@@ -201,8 +201,10 @@
   summary:hover, .link:hover { color: var(--text); }
   .more-link { text-decoration: none; display: flex; align-items: center; gap: 4px; } .more-link[aria-expanded=true] { margin-bottom: 8px; } .more-link[aria-expanded=true]::before { transform: translate(1px, -2px) rotate(45deg); } /* the same chevron as Advanced */
   .wide { grid-column: span 2; } .full { grid-column: 1 / -1; }
-  .fields-top:has(#f-think-box:not([hidden])):not(:has(#f-id-box.full)) { grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) minmax(0, 1fr) auto; }
-  .fields-top:has(#f-think-box:not([hidden])):not(:has(#f-id-box.full)) #f-id-box { grid-column: span 1; }
+  @media (min-width: 601px) {
+    .fields-top:has(#f-think-box:not([hidden])):not(:has(#f-id-box.full)) { grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) minmax(0, 1fr) auto; }
+    .fields-top:has(#f-think-box:not([hidden])):not(:has(#f-id-box.full)) #f-id-box { grid-column: span 1; }
+  }
   .gpu-add { display: flex; gap: 6px; margin-top: 2px; } .gpu-add input { flex: 1 1 auto; min-width: 0; } .gpu-add .btn { flex: 0 0 auto; height: 32px; }
   #f-gpus .link { color: inherit; min-height: auto; }
   #f-spec-json { margin-top: 10px; }
@@ -213,11 +215,10 @@
     .bar h1 { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); } /* the cost stays on the line */
     .bar:has(#gearbox[hidden]) { position: absolute; width: 1px; height: 1px; min-height: 0; padding: 0; border: 0; overflow: hidden; clip: rect(0 0 0 0); }
     .rel { position: static; } .bar .pop { left: 8px; right: 8px; width: auto; }
-    .fields, .fields-top:has(#f-think-box:not([hidden])):not(:has(#f-id-box.full)) { grid-template-columns: repeat(2, minmax(0, 1fr)); } /* labels like "Speculative decoding" fit on one line */
-    .fields-top:has(#f-think-box:not([hidden])):not(:has(#f-id-box.full)) #f-id-box { grid-column: span 2; }
+    .fields { grid-template-columns: repeat(2, minmax(0, 1fr)); } /* labels like "Speculative decoding" fit on one line */
   }
   @media (max-width: 420px) {
-    .bar .pop { grid-template-columns: 1fr; gap: 4px 12px; } .bar .pop > input, .bar .pop > select, .bar .pop > .pop-wide { margin-bottom: 8px; } .bar .pop > select:last-of-type { margin-bottom: 0; } /* each setting stacked: its status gets the full width */
+    .bar .pop { grid-template-columns: minmax(0, 1fr); gap: 4px 12px; } .bar .pop > input, .bar .pop > select, .bar .pop > .pop-wide { margin-bottom: 8px; } .bar .pop > select:last-of-type { margin-bottom: 0; } /* each setting stacked: its status gets the full width */
     .foot { flex-wrap: nowrap; } #cancel { display: none; } /* ✕, Esc and the backdrop close it */
   }
   @media (forced-colors: active) {
@@ -238,15 +239,15 @@
         <button class="icon" id="gear" type="button" title="Settings" aria-expanded="false" aria-controls="settings"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></button>
         <div class="pop" id="settings" role="group" aria-label="Settings" hidden>
           <div><div>DeepInfra API key</div><div class="sub" id="s-help-deepinfra"></div></div>
-          <input id="s-key-deepinfra" type="password" autocomplete="off" spellcheck="false" placeholder="Paste, Enter" aria-label="DeepInfra API key" aria-describedby="s-help-deepinfra">
+          <input id="s-deepinfra" type="password" autocomplete="off" spellcheck="false" placeholder="Paste, Enter" aria-label="DeepInfra API key" aria-describedby="s-help-deepinfra">
           <div><div>RunPod API key</div><div class="sub" id="s-help-runpod"></div></div>
-          <input id="s-key-runpod" type="password" autocomplete="off" spellcheck="false" placeholder="Paste, Enter" aria-label="RunPod API key" aria-describedby="s-help-runpod">
+          <input id="s-runpod" type="password" autocomplete="off" spellcheck="false" placeholder="Paste, Enter" aria-label="RunPod API key" aria-describedby="s-help-runpod">
           <div class="pop-wide">
             <div class="pop-row">
               <div><div>Nebius credentials JSON</div><div class="sub" id="s-help-nebius"></div></div>
-              <button class="btn" id="s-key-nebius-save" type="button">Save</button>
+              <button class="btn" id="s-nebius-save" type="button">Save</button>
             </div>
-            <textarea id="s-key-nebius" rows="2" autocomplete="off" spellcheck="false" placeholder="Paste service-account JSON" aria-label="Nebius credentials JSON" aria-describedby="s-help-nebius"></textarea>
+            <textarea id="s-nebius" rows="2" autocomplete="off" spellcheck="false" placeholder="Paste service-account JSON" aria-label="Nebius credentials JSON" aria-describedby="s-help-nebius"></textarea>
           </div>
           <div><div>Nebius project ID</div><div class="sub" id="s-help-nebius-project"></div></div>
           <input id="s-nebius-project" type="text" autocomplete="off" spellcheck="false" placeholder="project-…" aria-label="Nebius project ID" aria-describedby="s-help-nebius-project">
@@ -280,7 +281,7 @@
     <div id="d-body" hidden>
       <div class="fields fields-top">
         <div id="f-id-box" class="wide"><label for="f-id">Model ID · use in /model and API calls</label><input id="f-id" type="text" spellcheck="false"></div>
-        <div id="f-provider-box"><label for="f-provider">Provider</label><select id="f-provider"><option value="deepinfra">DeepInfra</option><option value="runpod">RunPod</option><option value="nebius">Nebius</option></select></div>
+        <div><label for="f-provider">Provider</label><select id="f-provider"></select></div>
         <div><label for="f-ctx">Context</label><select id="f-ctx"></select></div>
         <div id="f-think-box"><label class="check"><input id="f-think" type="checkbox"> Thinking</label></div>
       </div>
@@ -304,13 +305,13 @@
           <div id="f-repo-box" class="wide"><label for="f-repo">Hugging Face repo</label><input id="f-repo" type="text" spellcheck="false"></div>
           <div><label for="f-name">Display name</label><input id="f-name" type="text" maxlength="64"></div>
           <div><label for="f-rev">Revision</label><input id="f-rev" type="text" spellcheck="false" placeholder="latest"></div>
-          <div id="f-image-box" class="wide" hidden><label for="f-image">Container image</label><input id="f-image" type="text" spellcheck="false"></div>
+          <div id="f-image-box" class="wide" hidden><label for="f-image">Container image</label><input id="f-image" type="text" spellcheck="false" placeholder="default"></div>
           <div><label for="f-tool">Tool parser</label><input id="f-tool" type="text" spellcheck="false" placeholder="off" list="tool-parsers"></div>
           <div><label for="f-reason">Reasoning parser</label><input id="f-reason" type="text" spellcheck="false" placeholder="off" list="reason-parsers"></div>
           <div><label id="f-quant-l" for="f-quant">Quantization</label><select id="f-quant"></select><input id="f-quant-text" type="text" spellcheck="false" placeholder="e.g. modelopt_fp4" list="quant-opts" hidden></div>
           <div><label for="f-guard">Loop guard</label><select id="f-guard"><option value="off">Off</option><option value="on">On</option><option value="observe" title="Log loops only">Observe</option></select></div>
           <div><label for="f-maxin">Max input tokens</label><input id="f-maxin" type="number" min="1" step="1" placeholder="off" title="Claude Code compacts a conversation above it"></div>
-          <div id="f-extra-box" class="full"><label for="f-extra">Extra server arguments</label><textarea id="f-extra" rows="2" spellcheck="false" placeholder="e.g. --attention-backend dsa --disable-cuda-graph" title="Space-separated flags appended to the server command; use quotes for values with spaces."></textarea></div>
+          <div class="full"><label for="f-extra">Extra server arguments</label><textarea id="f-extra" rows="2" spellcheck="false" placeholder="e.g. --attention-backend dsa --disable-cuda-graph" title="Space-separated flags appended to the server command; use quotes for values with spaces"></textarea></div>
           <div id="f-spec-box"><label for="f-spec">Speculative decoding</label><select id="f-spec"></select></div>
           <div id="f-spec-n-box"><label for="f-spec-n">Tokens per step</label><input id="f-spec-n" type="number" min="1" max="16"></div>
           <div id="f-draft-box" class="wide"><label for="f-draft">Draft repo</label><input id="f-draft" type="text" list="f-drafts" spellcheck="false" placeholder="Owner/Draft-Model"></div>
@@ -323,7 +324,7 @@
           <button type="button" class="link more-link" id="f-samp-more" aria-expanded="false" aria-controls="f-samp">Sampling</button>
           <div class="fields" id="f-samp" role="group" aria-labelledby="f-samp-l"></div>
         </div>
-        <div class="sub sec" id="f-sglang-note" hidden>Sampling overrides and speculative decoding settings are vLLM-only: SGLang has no server-wide sampling override, and takes speculative flags in Extra server arguments.</div>
+        <div class="sub sec" id="f-sglang-note" hidden>Parser names are SGLang's (or "auto"). Sampling overrides and speculative decoding settings are vLLM-only: SGLang has no server-wide sampling override, and takes speculative flags in Extra server arguments.</div>
       </details>
     </div>
     <div class="foot" id="foot">
@@ -342,16 +343,15 @@
   var CONFIG = "/v8/management/config/plugins/configs/gpu-autoscale", CONFIG_ALL = "/v8/management/config";
   var KEY_NAME = "cpa_mgmt_key", REJECTED_NAME = "cpa_mgmt_key_rejected";
   var STARTING = /^(deploying|downloading|initializing)$/;
-  var STAGE = { deploying: "Deploying", downloading: "Downloading", initializing: "Loading" };
-  var KNOWN = /^(running|scaled-to-zero|failed|deploying|downloading|initializing)$/;
+  var STAGE = { deploying: "Deploying", downloading: "Downloading", initializing: "Loading", stopping: "Stopping" };
+  var KNOWN = /^(running|scaled-to-zero|failed|deploying|downloading|initializing|stopping)$/;
   var HF = "https://huggingface.co";
   var $ = function (id) { return document.getElementById(id); };
   var PROV_META = {
-    deepinfra: { label: "DeepInfra", keyLabel: "DeepInfra API key", keyUrl: "https://deepinfra.com/dash/api_keys", keyLink: "get one", gpuHint: "1xH200-141GB", coldStart: "~12 min" },
-    runpod: { label: "RunPod", keyLabel: "RunPod API key", keyUrl: "https://console.runpod.io/user/settings", keyLink: "get one", gpuHint: "2xNVIDIA B200", coldStart: "~5-10 min", volLabel: "Network volume ID", volPlaceholder: "optional, e.g. 2q9m7x4c", volHelp: "Optional RunPod network volume ID. With one, weights stay on it and the pod terminates on sleep; without one, the pod stops and its disk stays billed." },
-    nebius: { label: "Nebius", keyLabel: "Nebius credentials JSON", keyUrl: "https://docs.nebius.com/iam/service-accounts/authorized-keys", keyLink: "how to get it", gpuHint: "1xgpu-b300-sxm", coldStart: "~5-10 min", json: true, volLabel: "Shared filesystem ID", volPlaceholder: "optional, e.g. computefilesystem-e00…", volHelp: "Optional Nebius shared filesystem ID. With one, weights stay across stops; without one, stopping releases the disk and weights redownload on wake." }
+    deepinfra: { keyUrl: "https://deepinfra.com/dash/api_keys", keyLink: "get one", gpuHint: "1xH200-141GB" },
+    runpod: { keyUrl: "https://console.runpod.io/user/settings", keyLink: "get one", gpuHint: "2xNVIDIA B200", volLabel: "Network volume ID", volPlaceholder: "optional, e.g. 2q9m7x4c", volHelp: "With one, weights stay on it and the pod terminates on sleep; without one, the pod stops and its disk stays billed." },
+    nebius: { keyUrl: "https://docs.nebius.com/iam/service-accounts/authorized-keys", keyLink: "how to get it", gpuHint: "1xgpu-b300-sxm/1gpu-24vcpu-346gb", json: true, gpuPreset: true, volLabel: "Shared filesystem ID", volPlaceholder: "optional, e.g. computefilesystem-e00…", volHelp: "With one, weights stay across stops; without one, stopping releases the disk and weights redownload on wake." }
   };
-  var RUNTIME_IMG = { vllm: "vllm/vllm-openai:v0.34.0", sglang: "lmsysorg/sglang:v0.5.23-cu130" };
   var S = { models: [], providers: [], providerMap: {}, idle: null, nebiusProject: "", loaded: false, loadErr: null, busy: {}, note: {} };
   var IC = {
     wake: '<svg width="14" height="14" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4v16l13-8z" fill="currentColor"/></svg>',
@@ -413,29 +413,37 @@
   function lower(s) { return /^[A-Z][a-z]/.test(s) && !/^(DeepInfra|RunPod|Nebius|Hugging)/.test(s) ? s.charAt(0).toLowerCase() + s.slice(1) : s; }
   function prov(id) {
     id = id || "deepinfra";
-    if (S.providerMap[id]) return S.providerMap[id];
-    var m = PROV_META[id];
-    return { id: id, label: m ? m.label : id, configured: false, error: "", gpus: [], cold_start: m ? m.coldStart : "~5-10 min" };
+    return S.providerMap[id] || { id: id, label: id, configured: false, error: "", gpus: [], cold_start: "" };
   }
   function provLabel(id) { return prov(id).label; }
+  function coldStart(id) { return prov(id).cold_start || "~5-10 min"; }
+  function providerList() { return S.providers.length ? S.providers : Object.keys(PROV_META).map(prov); }
   function isSelfHosted(id) { return !!id && id !== "deepinfra"; }
-  function provIds() {
-    var ids = S.providers.map(function (p) { return p.id; });
-    ["deepinfra", "runpod", "nebius"].forEach(function (id) { if (ids.indexOf(id) < 0) ids.push(id); });
-    return ids;
+  var PROV_HTTP = /\b(deepinfra|runpod|nebius)\s+(\d{3})\b/i;
+  var NET_ERR = /dial tcp|i\/o timeout|connection refused|EOF|deadline exceeded/i;
+  function provErrInfo(msg, pid) {
+    var s = String(msg || "");
+    if (/project.?id/i.test(s) && /nebius|not configured|missing|required/i.test(s)) return { kind: "project", pid: "nebius" };
+    var m = PROV_HTTP.exec(s);
+    if (m) {
+      var id = m[1].toLowerCase(), code = Number(m[2]);
+      if (code === 401 || code === 403) return { kind: "auth", pid: id };
+      if (code === 429) return { kind: /\bquota\b/i.test(s) ? "quota" : "rate", pid: id };
+      if (code >= 500) return { kind: "down", pid: id };
+      if (code === 409 || ((code === 400 || code === 200) && /operation.?conflict|bad.?resource.?state|already in progress|currently (?:stopping|starting)/i.test(s))) return { kind: "busy", pid: id };
+      if (code === 200 && /\bquota\b/i.test(s)) return { kind: "quota", pid: id };
+      if (code >= 400 || code === 200) return { kind: "refused", pid: id };
+    }
+    if (NET_ERR.test(s)) return { kind: "down", pid: pid || "" };
+    return null;
   }
-  function matchProvHTTP(msg) {
-    var re = new RegExp("\\b(" + provIds().map(function (x) { return x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); }).join("|") + ")\\s+(\\d{3})\\b", "i");
-    var m = re.exec(String(msg || ""));
-    return m ? { id: m[1].toLowerCase(), code: Number(m[2]) } : null;
-  }
-  function isProvAuthErr(pid, msg) {
-    var h = matchProvHTTP(msg);
-    return !!(h && (!pid || h.id === pid) && (h.code === 401 || h.code === 403));
-  }
-  function isNebiusProjErr(msg) { return /project.?id/i.test(String(msg || "")) && /nebius|not configured|missing|required/i.test(String(msg || "")); }
-  function missingCredText(pid) { return pid === "nebius" ? "No Nebius credentials; add in Settings." : "No " + provLabel(pid) + " key; add it in Settings."; }
-  function rejectedCredText(pid) { return pid === "nebius" ? "Nebius credentials rejected; fix in Settings." : provLabel(pid) + " key rejected; fix in Settings."; }
+  function isProvAuthErr(pid, msg) { var info = provErrInfo(msg, pid); return !!(info && info.kind === "auth" && (!pid || info.pid === pid)); }
+  function isNebiusProjErr(msg) { var info = provErrInfo(msg); return !!(info && info.kind === "project"); }
+  function credName(pid) { return provLabel(pid) + (PROV_META[pid] && PROV_META[pid].json ? " credentials" : " key"); }
+  function missingCredText(pid) { return "No " + credName(pid) + "; add in Settings."; }
+  function rejectedCredText(pid) { return credName(pid) + " rejected; fix in Settings."; }
+  function rejectedPasteText(pid) { return PROV_META[pid] && PROV_META[pid].json ? "Rejected; paste another JSON." : "Rejected; paste another key."; }
+  function settingsLink(target, text) { return '<button type="button" class="link" data-open-settings="' + esc(target) + '">' + text + "</button>"; }
   // fmtCtx uses k = 1024 and M = 1048576; other values show in full.
   function fmtCtx(n) {
     n = Number(n);
@@ -626,25 +634,27 @@
   function errText(e, pid) {
     var msg = String(e && e.message != null ? e.message : e || "").replace(/\.$/, "");
     if (e && e.net) return "No reply; it may have gone through.";
-    var miss = /^([A-Za-z0-9_-]+)\s+API key not configured/i.exec(msg);
+    var miss = /(?:^|:\s*)([A-Za-z0-9_-]+)\s+API key not configured/i.exec(msg);
     if (miss) {
       var mp = S.providers.filter(function (p) { return p.label.toLowerCase() === miss[1].toLowerCase() || p.id === miss[1].toLowerCase(); })[0];
       return missingCredText(mp ? mp.id : pid || miss[1].toLowerCase());
     }
     if (/API key not configured/i.test(msg)) return missingCredText(pid || "deepinfra");
-    if (isNebiusProjErr(msg)) return "No Nebius project ID; add it in Settings.";
-    var ph = matchProvHTTP(msg);
-    if (ph) {
-      if (ph.code === 401 || ph.code === 403) return rejectedCredText(ph.id);
-      if (ph.code === 429) return provLabel(ph.id) + " is rate limiting; retry soon.";
-      if (ph.code >= 500) return provLabel(ph.id) + " didn't answer; retry soon.";
-      if (ph.code >= 400) return provLabel(ph.id) + " refused it; see the CPA log.";
-    }
+    var info = provErrInfo(msg, pid);
+    if (info && info.kind === "project") return "No Nebius project ID; add in Settings.";
+    if (info && info.kind === "auth") return rejectedCredText(info.pid);
     if (/no GPU available/.test(msg)) return /none free of/.test(msg) ? "No free GPU; add GPUs in Edit." : "Its GPUs failed to start; fix in Edit.";
-    if (/on any of its GPUs/.test(msg)) return (pid ? provLabel(pid) : "Provider") + " refused its GPUs; fix in Edit.";
+    if (/on any of its GPUs/.test(msg)) return (pid ? provLabel(pid) : info && info.pid ? provLabel(info.pid) : "Provider") + " refused its GPUs; fix in Edit.";
     if (/^delete deployment/.test(msg)) return "Couldn't delete its deployment; retry.";
+    if (info) {
+      var who = info.pid ? provLabel(info.pid) : "Provider";
+      if (info.kind === "quota") return who + " quota exceeded; see the CPA log.";
+      if (info.kind === "rate") return who + " is rate limiting; retry soon.";
+      if (info.kind === "busy") return who + " is busy; retry soon.";
+      if (info.kind === "down") return who + " didn't answer; retry soon.";
+      if (info.kind === "refused") return who + " refused it; see the CPA log.";
+    }
     if (/already exists/.test(msg)) return "That model ID is taken; change it.";
-    if (/dial tcp|i\/o timeout|connection refused|EOF|deadline exceeded/i.test(msg)) return (pid ? provLabel(pid) : "Provider") + " didn't answer; retry soon.";
     if (/^model .* (not found|was removed)$/.test(msg)) return "Removed elsewhere; the list will update.";
     if (/unknown provider/i.test(msg)) return "Unknown provider; fix in Edit.";
     if (/hf_repo/.test(msg)) return "Hugging Face repo must be owner/name.";
@@ -658,18 +668,17 @@
     if (/^(Management key|No management key)/.test(msg)) return msg + "; enter it above.";
     if (/; /.test(msg) && /^[A-Z]/.test(msg)) return msg + "."; // already says what to do
     if (/^Can't reach|^CLIProxyAPI didn't/.test(msg)) return msg + "; retry shortly.";
-    if (/not implemented/i.test(msg)) return msg.charAt(0).toUpperCase() + msg.slice(1) + ".";
     if (!(e && e.status === 400)) return e && e.status > 400 && e.status < 500 ? "CLIProxyAPI refused it; see the CPA log." : "CLIProxyAPI error; see the CPA log."; // the raw text is in the tooltip
     return msg.charAt(0).toUpperCase() + msg.slice(1) + "."; // shown clamped, whole in the tooltip
   }
   function isNoGPU(text) { return /^no free GPU/i.test(text); }
   function provBannerIssue(p) {
-    if (isProvAuthErr(p.id, p.error)) return { text: rejectedCredText(p.id), focus: p.id, tip: p.error };
-    if (isNebiusProjErr(p.error)) return { text: "No Nebius project ID; add it in Settings.", focus: "nebius-project", tip: p.error };
-    var ph = matchProvHTTP(p.error);
-    if (ph && ph.code === 429) return { text: p.label + " is rate limiting; retrying.", tip: p.error };
-    if (ph && ph.code >= 400 && ph.code < 500) return { text: p.label + " error; see the CPA log.", tip: p.error };
-    if ((ph && ph.code >= 500) || /dial tcp|i\/o timeout|connection refused|EOF|deadline exceeded/i.test(p.error)) return { text: p.label + " didn't answer; retrying.", tip: p.error };
+    var info = provErrInfo(p.error, p.id);
+    if (info && info.kind === "auth") return { text: rejectedCredText(p.id), focus: p.id, tip: p.error };
+    if (info && info.kind === "project") return { text: "No Nebius project ID; add in Settings.", focus: "nebius-project", tip: p.error };
+    if (info && info.kind === "rate") return { text: p.label + " is rate limiting; retrying.", tip: p.error };
+    if (info && info.kind === "down") return { text: p.label + " didn't answer; retrying.", tip: p.error };
+    if (info) return { text: p.label + " error; see the CPA log.", tip: p.error };
     return { text: p.label + ": " + p.error.replace(/\.$/, "") + ".", tip: p.error };
   }
 
@@ -691,7 +700,7 @@
     $("banner-act").hidden = !act;
     set($("banner-act"), "textContent", act || "");
   }
-  $("banner-act").addEventListener("click", function () { if (bannerAct === "Settings") openSettings(bannerFocus || true); else useKey(true); });
+  $("banner-act").addEventListener("click", function () { if (bannerAct === "Settings") openSettings(bannerFocus); else useKey(true); });
   function banner() {
     banner0();
     // The bar's controls keep their place: hidden only while the key box asks for a key, and
@@ -701,10 +710,11 @@
     $("gearbox").hidden = !sentKey || keyUp || failed;
     $("add").hidden = $("gearbox").hidden || !S.loaded && !!S.loadErr; // until the list loads
     $("gearbox").style.visibility = verified && (S.loaded || S.loadErr) ? "" : "hidden"; // an accepted key: Settings even if the list failed
-    $("add").style.visibility = verified && S.loaded ? "" : "hidden"; // the GPUs and the key's state come with the list
+    $("add").style.visibility = verified && S.loaded ? "" : "hidden"; // the GPU lists and provider states come with the list
   }
   function banner0() {
     var e = S.loadErr;
+    bannerFocus = "";
     // A typed key stays "Checking…" until the list loads, so focus has somewhere to go when the box closes.
     if (verified && S.loaded || e || !sentKey) { $("key-use").removeAttribute("aria-busy"); $("key-use").textContent = "Use key"; $("key").readOnly = false; }
     if (sentKey && (sentKey !== verified || !S.loaded) && $("key-use").getAttribute("aria-busy") === "true" && !e) return; // the banner stays; its button says "Checking…"
@@ -718,14 +728,14 @@
       S.models.forEach(function (m) { used[m.provider || "deepinfra"] = 1; });
       var anyConf = S.providers.some(function (p) { return p.configured; });
       if (!anyConf && !S.models.length) {
-        bannerFocus = "deepinfra";
+        bannerFocus = (S.providers[0] || {}).id || "deepinfra";
         return showBanner("No provider configured; add credentials in Settings.", "warn", "", "Settings");
       }
       var issues = [];
       S.providers.forEach(function (p) {
         if (!p.configured && used[p.id]) issues.push({ text: missingCredText(p.id), focus: p.id, tip: "" });
         else if (p.configured && p.error) issues.push(provBannerIssue(p));
-        else if (p.id === "nebius" && p.configured && !S.nebiusProject && used.nebius) issues.push({ text: "No Nebius project ID; add it in Settings.", focus: "nebius-project", tip: "" });
+        else if (p.id === "nebius" && p.configured && !S.nebiusProject && used.nebius) issues.push({ text: "No Nebius project ID; add in Settings.", focus: "nebius-project", tip: "" });
       });
       if (issues.length) {
         var ff = (issues.filter(function (x) { return x.focus; })[0] || {}).focus || "";
@@ -734,7 +744,6 @@
         return set($("banner-text"), "title", issues.map(function (x) { return x.tip; }).filter(Boolean).join("\n"));
       }
     }
-    bannerFocus = "";
     showBanner("");
   }
 
@@ -750,8 +759,9 @@
   }
   function priceOf(m) { return Number(m.usd_per_hour) || (gpuInfo(m.provider, m.gpu) || {}).usd_per_hour || 0; }
   function findModel(id) { for (var i = 0; i < S.models.length; i++) if (S.models[i].id === id) return S.models[i]; return null; }
+  function cmpPrice(a, b) { return a > 0 && b > 0 ? a - b : a > 0 ? -1 : b > 0 ? 1 : 0; }
   function cheapest(pid, gpus) {
-    return (gpus || []).slice().sort(function (a, b) { return ((gpuInfo(pid, a) || {}).usd_per_hour || 0) - ((gpuInfo(pid, b) || {}).usd_per_hour || 0); });
+    return (gpus || []).slice().sort(function (a, b) { return cmpPrice((gpuInfo(pid, a) || {}).usd_per_hour, (gpuInfo(pid, b) || {}).usd_per_hour); });
   }
   function idleLeft(m) { var last = Number(m.last_used_unix); return last > 0 && S.idle != null ? Math.ceil((last + S.idle * 60 - Date.now() / 1000) / 60) : null; }
   function label(m) { return m.display_name || m.id; }
@@ -766,13 +776,13 @@
     var where = m.gpu && st !== "scaled-to-zero" ? gpuDisplay(pid, m.gpu) : gpuDisplay(pid, next);
     var many = S.models.filter(function (x) { return x.status === "running"; }).length > 1; // with one, the top bar's total is its price
     r.facts = (st === "running" && p && many ? money(p) + "/hr · " : "") + where + " · " + fmtCtx(m.context) + " ctx";
-    r.dot = st === "running" ? "run" : STARTING.test(st) ? "start" : st === "failed" ? "fail" : KNOWN.test(st) ? "" : "unk";
+    r.dot = st === "running" ? "run" : STAGE[st] ? "start" : st === "failed" ? "fail" : KNOWN.test(st) ? "" : "unk";
     if (st === "failed") {
       r.line2 = gpus.some(function (g) { return g !== m.gpu; }) ? "Failed; Wake tries the next GPU." : "Failed; try other GPUs, then Wake.";
       r.kind = "err";
     }
-    if (m.error && !(pv.configured && /API key not configured/i.test(m.error))) { r.line2 = errText(m.error, pid); r.kind = isNoGPU(r.line2) ? "warn" : "err"; r.tip = m.error; }
-    var bannerSays = knownProv && S.loaded && (!pv.configured || isProvAuthErr(pid, pv.error) || isNebiusProjErr(pv.error));
+    if (m.error && !(pv.configured && /API key not configured/i.test(m.error)) && !(pid === "nebius" && S.nebiusProject && isNebiusProjErr(m.error))) { r.line2 = errText(m.error, pid); r.kind = isNoGPU(r.line2) ? "warn" : "err"; r.tip = m.error; }
+    var bannerSays = knownProv && S.loaded && (!pv.configured || isProvAuthErr(pid, pv.error) || isNebiusProjErr(pv.error) || (pid === "nebius" && !S.nebiusProject));
     if ((/in Settings\.$/.test(r.line2) || st === "unknown") && bannerSays) { r.line2 = ""; r.kind = ""; } // the banner says it
     if (note) { r.line2 = note.text; r.kind = note.kind; r.tip = note.tip || ""; }
     if (S.busy[m.id]) { r.tip = ""; } // shown in the time slot
@@ -811,11 +821,11 @@
     return li;
   }
   function fillRow(li, m) {
-    var st = m.status || "unknown", i = rowInfo(m), name = label(m), up = st === "running", cs = prov(m.provider).cold_start || "~5-10 min";
-    var act = STARTING.test(st) || S.busy[m.id] || !KNOWN.test(st) || !verified ? "" : up ? "sleep" : "wake"; // without an accepted key nothing would be sent
+    var st = m.status || "unknown", i = rowInfo(m), name = label(m), up = st === "running", cs = coldStart(m.provider);
+    var act = STAGE[st] || S.busy[m.id] || !KNOWN.test(st) || !verified ? "" : up ? "sleep" : "wake"; // without an accepted key nothing would be sent
     set(li.dot, "className", "dot " + i.dot);
     li.dot.setAttribute("aria-label", KNOWN.test(st) ? st : "status " + st);
-    if (STAGE[st]) li.dot.setAttribute("aria-hidden", "true"); else li.dot.removeAttribute("aria-hidden"); // the time slot says "Deploying"
+    if (STAGE[st]) li.dot.setAttribute("aria-hidden", "true"); else li.dot.removeAttribute("aria-hidden"); // the time slot says the stage
     li.nm.setAttribute("aria-describedby", (STAGE[st] ? [] : [li.dot.id]).concat(li.idf.id, li.prov.id, li.facts.id, li.l2.id, li.t.id).join(" "));
     set(li.dot, "title", KNOWN.test(st) ? "" : "Status " + st);
     set(li.nm, "textContent", name);
@@ -832,8 +842,8 @@
     li.classList.toggle("noact", !act);
     li.classList.toggle("rest", st === "scaled-to-zero" && !i.line2);
     set(li.facts, "title", i.prov + " · " + i.facts);
-    // The time slot: "Copied" briefly, a start's stage, else the last use.
-    var flash = S.busy[m.id] || (S.flash && S.flash.id === m.id ? S.flash.text : ""), used = ago(m.last_used_unix), stage = STAGE[st], t = flash || stage || used;
+    // The time slot: "Copied" briefly, a transition stage, else the last use.
+    var flash = S.busy[m.id] || (S.flash && S.flash.id === m.id ? S.flash.text : ""), used = ago(m.last_used_unix), stage = STAGE[st], starting = STARTING.test(st), t = flash || stage || used;
     li.classList.toggle("copied", !!flash || !!stage);
     var tv = li.t.children[1], isTime = t === used && !!used;
     if (tv.textContent !== t) tv.textContent = t;
@@ -842,10 +852,10 @@
     var ago0 = !isTime ? t : used === "now" ? "used now" : " ago";
     if (!whole) tv.removeAttribute("aria-hidden"); else tv.setAttribute("aria-hidden", "true"); // a word is said with what follows it, in one span
     var left = st === "running" ? idleLeft(m) : null;
-    var more = stage ? "; a new deployment takes " + cs : left == null ? "" : left > 0 ? "; idle stop in " + left + "m" : "; idle stop due";
+    var more = starting ? "; a new deployment takes " + cs : left == null ? "" : left > 0 ? "; idle stop in " + left + "m" : "; idle stop due";
     if (li.t.children[2].textContent !== ago0 + more) li.t.children[2].textContent = ago0 + more; // one span, so it reads "ago; idle stop…"
     li.t.children[2].hidden = !(ago0 + more);
-    set(li.sw, "title", stage ? (used && used !== "now" ? "Started " + used + " ago; " : "") + "a new deployment takes " + cs : used ? "Last used" + (left == null ? "" : left > 0 ? "; idle stop in " + left + "m" : "; idle stop due") : "");
+    set(li.sw, "title", starting ? (used && used !== "now" ? "Started " + used + " ago; " : "") + "a new deployment takes " + cs : st === "stopping" ? "Stopping its GPUs" : used ? "Last used" + more : "");
     if (!act && document.activeElement === li.tog) li.nm.focus({ preventScroll: true });
     li.tog.hidden = !act;
     if (act && li.tog.getAttribute("data-act") !== act) { li.tog.setAttribute("data-act", act); li.tog.innerHTML = IC[act]; }
@@ -936,7 +946,7 @@
       var n = note(id, isNoGPU(t) ? "warn" : "err", t, verb + ": " + e.message);
       // A lost reply settles on the next load: gone if it happened, "Not done" if not.
       n.verb = verb;
-      if (e.net) n.done = function (m) { return act === "remove" ? !m : !!m && (act === "sleep" ? m.status === "scaled-to-zero" : keep ? m.last_used_unix >= sentAt - 1 : m.status === "running" || STARTING.test(m.status)); };
+      if (e.net) n.done = function (m) { return act === "remove" ? !m : !!m && (act === "sleep" ? m.status === "scaled-to-zero" || m.status === "stopping" : keep ? m.last_used_unix >= sentAt - 1 : m.status === "running" || STARTING.test(m.status)); };
       announce(id + ": " + (/^(Wake|Sleep|Keep awake|Remove)\b/.test(S.note[id].text) ? "" : verb + (e.net ? ": " : " failed: ")) + S.note[id].text);
     }).then(function () { render(); load(); });
   }
@@ -977,10 +987,10 @@
     menu.setAttribute("role", "menu");
     menu.setAttribute("aria-label", label(m));
     var left = m.status === "running" ? idleLeft(m) : null, used = ago(m.last_used_unix);
-    var row = rowOf(id), act = STARTING.test(m.status) || S.busy[id] || !KNOWN.test(m.status) || !verified ? "" : m.status === "running" ? "sleep" : "wake";
+    var row = rowOf(id), act = STAGE[m.status] || S.busy[id] || !KNOWN.test(m.status) || !verified ? "" : m.status === "running" ? "sleep" : "wake";
     var touch = touchy() || byKey; // touch hides the time slot, and the keyboard can't hover it: the menu says it
     var cutL2 = row && !row.l2.hidden && row.l2.scrollWidth > row.l2.clientWidth + 1 ? row.l2.textContent : ""; // a note the row cuts off
-    var info = !touch ? cutL2 : [cutL2, STAGE[m.status] ? "a new deployment takes " + (prov(m.provider).cold_start || "~5-10 min") : "", left == null ? "" : left > 0 ? "idle stop in " + left + "m" : "idle stop due"].filter(Boolean).join(" · "); // the row shows the time
+    var info = !touch ? cutL2 : [cutL2, STARTING.test(m.status) ? "a new deployment takes " + coldStart(m.provider) : "", left == null ? "" : left > 0 ? "idle stop in " + left + "m" : "idle stop due"].filter(Boolean).join(" · "); // the row shows the time
     info = info.charAt(0).toUpperCase() + info.slice(1);
     menu.innerHTML = (info ? '<div class="sub" id="menu-info" role="none" style="padding:4px 8px">' + esc(info) + "</div>" : "") +
       (act && (touchy() || held) ? '<button type="button" role="menuitem" data-do="' + act + '">' + (act === "wake" ? "Wake" : "Sleep") + "</button>" : "") + // touch: no hover action
@@ -1144,7 +1154,6 @@
     return request(CONFIG, "GET").then(function (c) { cfg = c || {}; renderSettings(); }, function () {});
   }
   var S_FIELDS = { deepinfra: "DeepInfra API key", runpod: "RunPod API key", nebius: "Nebius credentials JSON", "nebius-project": "Nebius project ID", idle: "Idle stop" };
-  function sInput(w) { return $(w === "idle" ? "s-idle" : w === "nebius-project" ? "s-nebius-project" : "s-key-" + w); }
   function renderSettings(force) {
     var idle = S.idle != null ? Number(S.idle) : cfg && cfg["idle-minutes"] != null ? Number(cfg["idle-minutes"]) : 30, sel = $("s-idle");
     var opts = [15, 30, 60, 120, 240];
@@ -1153,56 +1162,36 @@
     if (force || (sel._html !== html && document.activeElement !== sel)) { sel._html = html; sel.innerHTML = html; }
     sel.disabled = !cfg && !S.loaded;
     var proj = S.loaded ? S.nebiusProject : (cfg && cfg["nebius-project-id"]) || "", pinp = $("s-nebius-project");
-    if (force || (pinp._val !== proj && document.activeElement !== pinp)) { pinp._val = pinp._saved = proj; pinp.value = proj; }
+    if (force || (pinp._val !== proj && document.activeElement !== pinp)) { pinp._val = proj; pinp.value = proj; }
     pinp.disabled = !cfg && !S.loaded;
-    ["deepinfra", "runpod", "nebius"].forEach(function (pid) {
-      var p = prov(pid), meta = PROV_META[pid], mine = sNotes[pid], h = $("s-help-" + pid);
+    function setHelp(which, text, linkHtml, kind, tip) {
+      var h = $("s-help-" + which);
+      if (linkHtml) { if (h._html !== linkHtml) { h._html = linkHtml; h.innerHTML = linkHtml; } }
+      else { h._html = ""; set(h, "textContent", text); }
+      set(h, "className", "sub" + (kind ? " " + kind : ""));
+      set(h, "title", tip || h.textContent);
+    }
+    providerList().forEach(function (p) {
+      var pid = p.id, meta = PROV_META[pid], mine = sNotes[pid];
+      if (!meta || !$("s-help-" + pid)) return;
       var rej = p.configured && isProvAuthErr(pid, p.error);
-      var rejText = meta.json ? "Rejected; paste another JSON." : "Rejected; paste another key.";
-      if (!mine && S.loaded && !p.configured) {
-        var lh = 'Not set; <a href="' + meta.keyUrl + '" target="_blank" rel="noopener" style="color:inherit">' + meta.keyLink + "</a>.";
-        if (h._html !== lh) { h._html = lh; h.innerHTML = lh; }
-      } else {
-        h._html = "";
-        set(h, "textContent", mine ? mine.text : !S.loaded ? "" : rej ? rejText : "Set.");
-      }
-      set(h, "className", "sub" + (mine && mine.kind ? " " + mine.kind : !mine && rej ? " warn" : ""));
-      set(h, "title", (mine && mine.tip) || (rej ? p.error : h.textContent));
+      var link = !mine && S.loaded && !p.configured ? 'Not set; <a href="' + meta.keyUrl + '" target="_blank" rel="noopener" style="color:inherit">' + meta.keyLink + "</a>." : "";
+      setHelp(pid, mine ? mine.text : !S.loaded ? "" : rej ? rejectedPasteText(pid) : "Set.", link, mine && mine.kind ? mine.kind : !mine && rej ? "warn" : "", (mine && mine.tip) || (rej ? p.error : ""));
     });
-    var np = prov("nebius"), pMine = sNotes["nebius-project"], ph = $("s-help-nebius-project");
+    var np = prov("nebius"), pMine = sNotes["nebius-project"];
     var projWarn = isNebiusProjErr(np.error) || (np.configured && !proj && S.models.some(function (m) { return m.provider === "nebius"; }));
-    if (!pMine && S.loaded && !proj) {
-      var plh = (projWarn ? "Missing; " : "Not set; ") + '<a href="https://console.nebius.com/" target="_blank" rel="noopener" style="color:inherit">find in console</a>.';
-      if (ph._html !== plh) { ph._html = plh; ph.innerHTML = plh; }
-    } else {
-      ph._html = "";
-      set(ph, "textContent", pMine ? pMine.text : !S.loaded ? "" : "Set.");
-    }
-    set(ph, "className", "sub" + (pMine && pMine.kind ? " " + pMine.kind : !pMine && projWarn ? " warn" : ""));
-    set(ph, "title", (pMine && pMine.tip) || (projWarn && np.error) || ph.textContent);
-    var iMine = sNotes.idle, ih = $("s-help-idle");
-    set(ih, "textContent", iMine ? iMine.text : "Since the last request.");
-    set(ih, "className", "sub" + (iMine && iMine.kind ? " " + iMine.kind : ""));
-    set(ih, "title", (iMine && iMine.tip) || ih.textContent);
-  }
-  function firstSettingsFocus() {
-    var used = {};
-    S.models.forEach(function (m) { used[m.provider || "deepinfra"] = 1; });
-    for (var i = 0; i < S.providers.length; i++) {
-      var p = S.providers[i];
-      if ((p.configured && isProvAuthErr(p.id, p.error)) || (!p.configured && used[p.id])) return p.id;
-      if (p.id === "nebius" && (isNebiusProjErr(p.error) || (p.configured && !S.nebiusProject && used.nebius))) return "nebius-project";
-    }
-    if (S.loaded && !S.providers.some(function (p) { return p.configured; })) return "deepinfra";
-    return "idle";
+    var pLink = !pMine && S.loaded && !proj ? (projWarn ? "Missing; " : "Not set; ") + '<a href="https://console.nebius.com/" target="_blank" rel="noopener" style="color:inherit">find in console</a>.' : "";
+    setHelp("nebius-project", pMine ? pMine.text : !S.loaded ? "" : "Set.", pLink, pMine && pMine.kind ? pMine.kind : !pMine && projWarn ? "warn" : "", (pMine && pMine.tip) || (projWarn && np.error) || "");
+    var iMine = sNotes.idle;
+    setHelp("idle", iMine ? iMine.text : "Since the last request.", "", iMine && iMine.kind, iMine && iMine.tip);
   }
   function openSettings(focusTarget) {
     $("settings").hidden = false;
     $("gear").setAttribute("aria-expanded", "true");
     Object.keys(sNotes).forEach(function (w) { if (sNotes[w].kind !== "err") delete sNotes[w]; }); // failures stay until the next change
     renderSettings();
-    var target = typeof focusTarget === "string" ? focusTarget : firstSettingsFocus();
-    focusQuiet(sInput(target) || $("s-key-deepinfra"));
+    var target = focusTarget || bannerFocus || (S.loaded && !S.providers.some(function (p) { return p.configured; }) ? (S.providers[0] || {}).id || "deepinfra" : "idle");
+    focusQuiet($("s-" + target) || $("s-deepinfra"));
   }
   function closeSettings(refocus) {
     if ($("settings").hidden) return;
@@ -1218,13 +1207,12 @@
     closeSettings();
     if (e.pointerType !== "mouse") { e.preventDefault(); dropClick(); $("gear").focus({ preventScroll: true }); } // the tap that closes it doesn't reach what's under it
   });
-  // sMsg shows a settings status in that setting's help line and says it.
   var sNotes = {};
   // sErr is a settings failure in a few words; the raw text is the tooltip.
   function sErr(e, sent, which) {
     if (e.net) return sent === false ? "No reply; not saved, retry." : "No reply; may have saved.";
     if (e.kind === "key") return "Key rejected; enter it above.";
-    if (isProvAuthErr("", e.message)) return which === "nebius" ? "Rejected; paste another JSON." : "Rejected; paste another key.";
+    if (isProvAuthErr("", e.message)) return rejectedPasteText(which);
     if (/^Unexpected reply/.test(e.message)) return "Not saved; reload the panel.";
     if (e.kind === "ban" || e.kind === "hdr") return "Not saved; see the banner.";
     if (e.status === 400 && which !== "idle") {
@@ -1236,9 +1224,8 @@
     return "Not saved; see the CPA log.";
   }
   function sMsg(text, kind, which, tip) {
-    if (!which) return;
-    if (text) sNotes[which] = { text: text, kind: kind || "", tip: tip || "" }; else delete sNotes[which];
-    set($("s-msg"), "textContent", text ? (S_FIELDS[which] ? S_FIELDS[which] + ": " : "") + text : "");
+    sNotes[which] = { text: text, kind: kind || "", tip: tip || "" };
+    set($("s-msg"), "textContent", (S_FIELDS[which] ? S_FIELDS[which] + ": " : "") + text);
     renderSettings();
     if ((kind === "err" || kind === "warn") && $("settings").hidden) { // a failure after it closed: show it (after the dialog, which would cover it)
       var show = function () { $("settings").hidden = false; $("gear").setAttribute("aria-expanded", "true"); };
@@ -1246,8 +1233,13 @@
       announce((S_FIELDS[which] || "Settings") + ": " + text); // named: not taken for the dialog's own
     }
   }
+  function resumeDialog(nextProv) {
+    resumeTarget = "";
+    closeSettings();
+    if (draft && draft !== "add") openEdit(draft); else openAdd(nextProv);
+  }
   function saveKey(pid) {
-    var inp = sInput(pid), meta = PROV_META[pid], k = inp.value.trim();
+    var inp = $("s-" + pid), meta = PROV_META[pid], k = inp.value.trim();
     if (!k) return inp.focus();
     if (!meta.json && /\s/.test(k)) return sMsg("Has spaces; paste it again.", "err", pid);
     sMsg("Saving…", "", pid);
@@ -1266,59 +1258,60 @@
       });
       return load().then(function () {
         var p = prov(pid);
-        if (isProvAuthErr(pid, p.error)) return sMsg(meta.json ? "Rejected; paste another JSON." : "Rejected; paste another key.", "warn", pid, p.error);
-        if (addAfterKey) {
+        if (isProvAuthErr(pid, p.error)) return sMsg(rejectedPasteText(pid), "warn", pid, p.error);
+        if (resumeTarget === "any" || resumeTarget === pid) {
           if (pid === "nebius" && !S.nebiusProject) {
-            addAfterKey = "nebius";
+            resumeTarget = "nebius";
             sMsg("Needed for Nebius.", "warn", "nebius-project");
             return focusQuiet($("s-nebius-project"));
           }
-          var nextProv = typeof addAfterKey === "string" ? addAfterKey : pid;
-          addAfterKey = "";
-          closeSettings();
-          if (draft && draft !== "add") openEdit(draft); else openAdd(nextProv);
+          resumeDialog(resumeTarget === "any" ? pid : resumeTarget);
         }
       });
     }
   }
-  ["deepinfra", "runpod"].forEach(function (pid) {
-    sInput(pid).addEventListener("keydown", function (e) { if (e.key === "Enter") { e.preventDefault(); saveKey(pid); } });
+  Object.keys(PROV_META).filter(function (pid) { return !PROV_META[pid].json; }).forEach(function (pid) {
+    $("s-" + pid).addEventListener("keydown", function (e) { if (e.key === "Enter") { e.preventDefault(); saveKey(pid); } });
   });
-  $("s-key-nebius-save").addEventListener("click", function () { saveKey("nebius"); });
-  $("s-key-nebius").addEventListener("keydown", function (e) { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); saveKey("nebius"); } });
-  function saveNebiusProject() {
-    var inp = $("s-nebius-project"), v = inp.value.trim();
-    if (v === inp._saved) return;
-    if (/\s/.test(v)) return sMsg("Has spaces; check the ID.", "err", "nebius-project");
-    sMsg("Saving…", "", "nebius-project");
+  $("s-nebius-save").addEventListener("click", function () { saveKey("nebius"); });
+  $("s-nebius").addEventListener("keydown", function (e) { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); saveKey("nebius"); } });
+  function saveCfg(which, apply, check, after) {
+    sMsg("Saving…", "", which);
     var sent = false;
     cfgWrite(function () {
       return request(CONFIG, "GET").then(function (c) {
         c = c || {};
-        if (v) c["nebius-project-id"] = v; else delete c["nebius-project-id"];
+        apply(c);
         sent = true;
-        return request(CONFIG, "PUT", c).then(function () { cfg = c; S.nebiusProject = v; inp._val = inp._saved = v; });
+        return request(CONFIG, "PUT", c).then(function () { cfg = c; });
       });
     }).then(function () {
-      sMsg("Saved.", "", "nebius-project");
+      if (after) after();
+      sMsg("Saved.", "", which);
+    }, function (e) {
+      sMsg(sErr(e, sent, which), "err", which, e.message); // a 400 may be about any plugin setting
+      if (e.kind === "hdr" || e.kind === "ban") load(); // the banner it points to
+      if (!(e.net && sent)) renderSettings(true); // "may have saved": keep showing what was picked
+      if (e.net && sent) settle(function () { // the list carries the saved value
+        renderSettings(true);
+        sMsg(check() ? "Saved." : "Not saved; retry.", check() ? "" : "err", which);
+      });
+    });
+  }
+  function saveNebiusProject() {
+    var inp = $("s-nebius-project"), v = inp.value.trim();
+    if (v === inp._val) return;
+    if (/\s/.test(v)) return sMsg("Has spaces; check the ID.", "err", "nebius-project");
+    saveCfg("nebius-project", function (c) {
+      if (v) c["nebius-project-id"] = v; else delete c["nebius-project-id"];
+    }, function () { return S.nebiusProject === v; }, function () {
+      S.nebiusProject = v; inp._val = v;
       Object.keys(S.note).forEach(function (id) {
         var m = findModel(id);
         if (m && m.provider === "nebius" && /project ID/i.test(S.note[id].text)) delete S.note[id];
       });
-      return load().then(function () {
-        if (addAfterKey === "nebius" && v && prov("nebius").configured) {
-          addAfterKey = "";
-          closeSettings();
-          if (draft && draft !== "add") openEdit(draft); else openAdd("nebius");
-        }
-      });
-    }, function (e) {
-      sMsg(sErr(e, sent, "nebius-project"), "err", "nebius-project", e.message);
-      if (e.kind === "hdr" || e.kind === "ban") load();
-      if (!(e.net && sent)) renderSettings(true);
-      if (e.net && sent) settle(function () {
-        renderSettings(true);
-        sMsg(S.nebiusProject === v ? "Saved." : "Not saved; retry.", S.nebiusProject === v ? "" : "err", "nebius-project");
+      load().then(function () {
+        if (resumeTarget === "nebius" && v && prov("nebius").configured) resumeDialog("nebius");
       });
     });
   }
@@ -1328,24 +1321,7 @@
   $("s-idle").addEventListener("change", function () { clearTimeout(idleTimer); idleTimer = setTimeout(saveIdle, 600); }); // arrow keys step through values
   function saveIdle() {
     var n = Number($("s-idle").value);
-    sMsg("Saving…", "", "idle");
-    var sent = false;
-    cfgWrite(function () {
-      return request(CONFIG, "GET").then(function (c) {
-        c = c || {};
-        c["idle-minutes"] = n;
-        sent = true;
-        return request(CONFIG, "PUT", c).then(function () { cfg = c; S.idle = n; });
-      });
-    }).then(function () { sMsg("Saved.", "", "idle"); load(); }, function (e) {
-      sMsg(sErr(e, sent, "idle"), "err", "idle", e.message); // a 400 may be about any plugin setting
-      if (e.kind === "hdr" || e.kind === "ban") load(); // the banner it points to
-      if (!(e.net && sent)) renderSettings(true); // "may have saved": keep showing what was picked
-      if (e.net && sent) settle(function () { // the list carries the saved value
-        renderSettings(true);
-        sMsg(S.idle === n ? "Saved." : "Not saved; retry.", S.idle === n ? "" : "err", "idle");
-      });
-    });
+    saveCfg("idle", function (c) { c["idle-minutes"] = n; }, function () { return S.idle === n; }, function () { S.idle = n; load(); });
   }
 
   /* ---------- Hugging Face ---------- */
@@ -1381,11 +1357,26 @@
     [/command-?a-?plus/i, "cohere_command4", "cohere_command4"], [/command-?a-?reasoning/i, "cohere_command3", "cohere_command3"], [/ripple/i, "ripple", "ripple"], [/dots[._-]?(llm|3)|dots3/i, "dots", ""], [/muse[-_]?glimmer/i, "muse_glimmer", "muse_glimmer"], [/muse[-_]?spark/i, "muse", "muse"], [/\bbeam-?\d/i, "beam", "beam"],
     [/llama/i, "llama3_json", ""], [/magistral|ministral.*reason|mistral-medium-3\.5|mistral-small-4/i, "mistral", "mistral"], [/mistral|devstral/i, "mistral", ""]
   ];
-  // vLLM's tool_parsers and reasoning registries (main), as suggestions.
+  // vLLM's tool_parsers and reasoning registries (main), and SGLang v0.5.23's parser_names.py / reasoning_parser_names.py + auto.
   var TOOL_PARSERS = "dots granite-20b-fc deepseek_v3 deepseek_v31 deepseek_v32 deepseek_v4 deepseek_v41 cohere_command3 cohere_command4 ernie45 glm45 glm47 ling3 granite granite4 granite_toolcall_parser hermes hf beam poolside_v1 hunyuan_a13b hy_v3 hy_v4 internlm jamba lfm2 kimi_k2 kimi_k3 k2_horizon llama3_json llama4_json llama4_pythonic longcat mimo minimax_m2 minimax_m3 minicpm5 mistral olmo3 plamo3 muse muse_glimmer musespark openai phi4_mini_json pythonic qwen3_coder qwen3_json qwen3_xml ripple seed_oss step3 step3p5 step5 inkling xlam gigachat3 functiongemma gemma4 apertus zaya zaya_xml";
   var REASON_PARSERS = "deepseek_r1 deepseek_v3 deepseek_v4 deepseek_v41 poolside_v1 cohere_command3 cohere_command4 ernie45 gemma4 glm45 glm47 ling3 openai_gptoss granite granite_thinking_parser hf beam holo2 hunyuan_a13b hy_v3 hy_v4 kimi_k2 kimi_k3 k2_horizon mimo minicpmv minimax_m2 minimax_m2_append_think minimax_m3 mistral nemotron_v3 olmo3 plamo3 muse muse_glimmer musespark qwen3 ripple seed_oss step3 step3p5 step5 inkling zaya";
-  $("tool-parsers").innerHTML = TOOL_PARSERS.split(" ").map(function (p) { return '<option value="' + p + '">'; }).join("");
-  $("reason-parsers").innerHTML = REASON_PARSERS.split(" ").map(function (p) { return '<option value="' + p + '">'; }).join("");
+  var SGL_TOOL_PARSERS = "auto apertus2509 beam cohere_command4 deepseekv3 deepseekv31 deepseekv32 deepseekv4 deepseekv41 dots glm glm45 glm47 gpt-oss k2_horizon kimi_k2 kimi_k3 lfm2 ling3 llama3 mimo minicpm5 mistral muse poolside_v1 pythonic qwen qwen25 qwen3_coder spark25 step3 step3p5 minimax-m2 minimax-m3 nanbeige trinity interns1 hermes hunyuan gigachat3 gigachat35 gemma4 inkling iquest_q1 response_template";
+  var SGL_REASON_PARSERS = "auto apertus2509 beam deepseek-r1 deepseek-v3 deepseek-v4 deepseek-v41 dots glm45 ling3 hunyuan gpt-oss k2_horizon kimi kimi_k2 kimi_k3 mimo muse poolside_v1 qwen3 qwen3-thinking minimax minimax-append-think minimax-m3 nanbeige step3 step3p5 mistral nemotron_3 granite_thinking_parser interns1 gemma4 inkling iquest_q1 cohere_command4 gigachat35 response_template";
+  function syncParserLists(sgl) {
+    var tl = $("tool-parsers"), rl = $("reason-parsers");
+    if (tl._sgl === sgl) return;
+    tl._sgl = sgl;
+    var mk = function (list) { return list.split(" ").map(function (p) { return '<option value="' + p + '">'; }).join(""); };
+    tl.innerHTML = mk(sgl ? SGL_TOOL_PARSERS : TOOL_PARSERS);
+    rl.innerHTML = mk(sgl ? SGL_REASON_PARSERS : REASON_PARSERS);
+  }
+  function autoParser(v, sgl) { return !v ? "" : sgl ? "auto" : v; }
+  function pastedParser(v, vllmList, sglList, self, sgl) {
+    if (!v) return "";
+    if (!self) return known(vllmList, v);
+    return sgl && known(vllmList, v) && !known(sglList, v) ? "" : v;
+  }
+  syncParserLists(false);
   // QUANTS are the quantization values DeepInfra's deploy API accepts; blank lets vLLM read the repo's.
   var QUANTS = ["fp8", "awq", "gptq", "awq_marlin", "gptq_marlin", "compressed-tensors", "bitsandbytes"];
   var BYTES = { F64: 8, F32: 4, I32: 4, BF16: 2, F16: 2, I16: 2 };
@@ -1400,7 +1391,7 @@
     if (!b) { var p = (st && st.parameters) || {}; Object.keys(p).forEach(function (k) { b += p[k] * (BYTES[k] || 1); }); }
     return b / 1e9;
   }
-  // kvGB is the fp8 KV cache per token (diCreateBody sets kv_cache_dtype fp8), in GB.
+  // kvGB is an approximate KV cache size per token (at 1 byte/element, as DeepInfra's fp8), in GB.
   function kvGB(c) {
     c = c.text_config || c;
     var layers = c.num_hidden_layers || c.num_layers || 0; // LongCat says num_layers
@@ -1620,7 +1611,7 @@
   }
 
   /* ---------- add / edit dialog ---------- */
-  var dlg = $("dlg"), editing = null, hf = null, pickSeq = 0, showAll = 0, curProv = "deepinfra", provGPUs = {};
+  var dlg = $("dlg"), editing = null, hf = null, pickSeq = 0, showAll = 0, curProv = "deepinfra", provGPUs = {}, provVols = {};
   var GEN = [["temperature", "Temperature"], ["top_p", "Top p"], ["top_k", "Top k"], ["presence_penalty", "Presence penalty"],
     ["min_p", "Min p"], ["repetition_penalty", "Repetition penalty"], ["frequency_penalty", "Frequency penalty"], ["max_new_tokens", "Max output tokens"]];
   $("f-samp").innerHTML = GEN.map(function (g, i) { return '<div class="more"><label for="g-' + g[0] + '">' + g[1] + '</label><input id="g-' + g[0] + '" type="number" step="any"></div>'; }).join("");
@@ -1655,33 +1646,12 @@
       return a;
     }).join(" ");
   }
-  function suggestedDiskGB(weights, rt) {
-    if (!(weights > 0)) return 0;
-    return Math.ceil((weights * 1.15 + (rt === "sglang" ? 60 : 45)) / 10) * 10;
-  }
-  function defaultProv() {
-    for (var i = 0; i < S.providers.length; i++) if (S.providers[i].configured) return S.providers[i].id;
-    return "deepinfra";
-  }
   function syncProviderOptions(selected) {
-    var sel = $("f-provider"), list = S.providers.length ? S.providers.slice() : ["deepinfra", "runpod", "nebius"].map(prov);
+    var sel = $("f-provider"), list = providerList().slice();
     if (selected && !list.some(function (p) { return p.id === selected; })) list.push({ id: selected, label: selected });
     sel.innerHTML = list.map(function (p) { return '<option value="' + esc(p.id) + '">' + esc(p.label) + "</option>"; }).join("");
-    sel.value = selected || defaultProv();
-  }
-  function formSnapshot() {
-    var pid = $("f-provider").value || "deepinfra", self = isSelfHosted(pid), rt = $("f-runtime").value || "vllm";
-    var extra = parseArgs($("f-extra").value), sel = JSON.parse($("f-gpus").getAttribute("data-sel") || "[]");
-    var gen = {};
-    GEN.forEach(function (g) { var v = $("g-" + g[0]).value.trim(); if (v !== "" && isFinite(Number(v))) gen[g[0]] = Number(v); });
-    return {
-      id: $("f-id").value.trim(), provider: pid, display_name: $("f-name").value.trim(), hf_repo: repoOf($("f-repo").value || $("q").value),
-      revision: $("f-rev").value.trim(), gpus: sel.length && !$("f-gpus").hasAttribute("data-auto") ? sel : null, context: Number($("f-ctx").value) || 32768,
-      runtime: self ? rt : "", image: self ? $("f-image").value.trim() : "", disk_gb: self ? Number($("f-disk").value) || 0 : 0, volume: self ? $("f-volume").value.trim() : "",
-      extra_args: extra.args && extra.args.length ? extra.args : undefined, quantization: self ? $("f-quant-text").value.trim() : $("f-quant").value,
-      tool_parser: $("f-tool").value.trim(), reasoning_parser: $("f-reason").value.trim(), enable_thinking: $("f-think").checked,
-      loop_guard: $("f-guard").value, max_input_tokens: Number($("f-maxin").value) || undefined, generation_config: Object.keys(gen).length ? gen : undefined
-    };
+    sel.value = selected || (list.filter(function (p) { return p.configured; })[0] || list[0]).id;
+    curProv = sel.value;
   }
 
   function dMsg(text, kind, tip) {
@@ -1692,25 +1662,24 @@
     var dm = $("d-msg"); dm.setAttribute("data-full", text || "");
     if (dm.scrollHeight > dm.clientHeight + 1) dm.tabIndex = 0; else dm.removeAttribute("tabindex"); // cut off: focusable, to read it whole
   }
-  var addAfterKey = ""; // Add asked for provider credentials first
+  var resumeTarget = ""; // "" | "any" | provider id whose credentials Settings was opened to add
   var draftBody = null, draftMsg = ""; // an add to bring back, and what happened to it
-  var draft = ""; // the add form or the model id whose edit a rejected key interrupted
+  var draft = ""; // "add" or a model id whose form Settings or a rejected key interrupted
   // showDlg opens the dialog with the status region inside it: the page behind is inert, so it'd go unheard.
   var lostAdd = ""; // the ID of an add whose reply was lost, until a load says what happened
   var editOwn = null; // Edit: the model's own problem, in place of the size line until a GPU changes
   var dlgSession = 0; // bumped on each open, so a late reply knows whether its dialog is still there
   new ResizeObserver(function () { dlg.style.scrollPaddingBottom = $("foot").offsetHeight + 8 + "px"; }).observe($("foot")); // a focused field stays clear of the footer, whatever it shows
-  function showDlg() { dlgSession++; $("announce").textContent = ""; dlg.appendChild($("announce")); if (!dlg.open) dlg.showModal(); } // emptied first, so an old message isn't said again
+  function showDlg() { dlgSession++; noRefocus = false; $("announce").textContent = ""; dlg.appendChild($("announce")); if (!dlg.open) dlg.showModal(); } // emptied first, so an old message isn't said again
   function openAdd(preferredProv) {
+    if (S.loaded && !S.providers.some(function (p) { return p.configured; })) { resumeTarget = "any"; return openSettings(); }
+    if (draft === "add" && !draftBody) { draft = ""; editing = null; renderGpus(); showDlg(); return focusQuiet($("save")); }
     $("f-id").title = "";
     set($("f-why"), "textContent", ""); set($("f-why"), "title", ""); // not the last dialog's line, in this one's description
-    if (S.loaded && !S.providers.some(function (p) { return p.configured; })) { addAfterKey = true; return openSettings(true); } // nothing configured yet: guide user to Settings
     var back = draft === "add" && draftBody, msg = draftMsg; // an add that wasn't saved comes back filled
     draft = ""; draftBody = null; draftMsg = "";
-    editing = null; hf = null; showAll = 0; flags = {}; sampOpen = false; provGPUs = {}; $("adv").open = false;
-    var initProv = preferredProv || (back && back.provider) || defaultProv();
-    syncProviderOptions(initProv);
-    curProv = $("f-provider").value;
+    editing = null; hf = null; showAll = 0; flags = {}; sampOpen = false; provGPUs = {}; provVols = {}; $("adv").open = false;
+    syncProviderOptions(preferredProv || (back && back.provider));
     $("f-runtime").value = "vllm";
     $("f-disk").setAttribute("data-auto", "1");
     $("d-title").textContent = "Add model";
@@ -1860,11 +1829,13 @@
       $("cancel").hidden = false;
       // A pasted --max-model-len wins, but never past the repo's maximum (vLLM refuses to start).
       var ctx = Math.min(flags.context || 262144, h.max || 32768); // an unknown maximum: a size every model takes
-      var chosenProv = $("f-provider").value || defaultProv();
+      var chosenProv = $("f-provider").value, self = isSelfHosted(chosenProv), rt = $("f-runtime").value || "vllm", sgl = self && rt === "sglang";
+      var pTool = pastedParser(flags.tool, TOOL_PARSERS, SGL_TOOL_PARSERS, self, sgl);
+      var pReason = pastedParser(flags.reason, REASON_PARSERS, SGL_REASON_PARSERS, self, sgl);
       // The ID: a gated repo's copy keeps the gated repo's name; for a GGUF or a draft, it's the repo actually served.
-      fill({ id: freeId((from && !fromWhy ? from : repo).split("/")[1]), provider: chosenProv, runtime: $("f-runtime").value || "vllm", hf_repo: repo, context: ctx, enable_thinking: h.thinkOn,
-        tool_parser: (isSelfHosted(chosenProv) ? flags.tool : known(TOOL_PARSERS, flags.tool)) || h.tool, reasoning_parser: (isSelfHosted(chosenProv) ? flags.reason : known(REASON_PARSERS, flags.reason)) || h.reason,
-        quantization: flags.quant, revision: from ? "" : flags.rev, speculative_config: flags.spec, gpus: null, disk_gb: 0 }); // a pasted command's flags win
+      fill({ id: freeId((from && !fromWhy ? from : repo).split("/")[1]), provider: chosenProv, runtime: rt, hf_repo: repo, context: ctx, enable_thinking: h.thinkOn,
+        tool_parser: pTool || autoParser(h.tool, sgl), reasoning_parser: pReason || autoParser(h.reason, sgl),
+        quantization: flags.quant, revision: from ? "" : flags.rev, speculative_config: flags.spec, gpus: null, disk_gb: 0 }, { tool: !pTool, reason: !pReason }); // a pasted command's flags win
       flags = {};
       dMsg(h.found ? "" : "Hugging Face unreachable; see Advanced.", h.found ? "" : "err");
       if (!h.found) $("adv").open = true; // otherwise as the operator left it
@@ -1878,9 +1849,9 @@
   function openEdit(id) {
     var m = findModel(id);
     if (!m) return;
-    if (draft === id) { draft = ""; editing = id; showDlg(); return $("save").focus({ preventScroll: true }); }
-    draft = "";
-    editing = id; hf = null; showAll = 0; sampOpen = false; provGPUs = {};
+    if (draft === id) { draft = ""; editing = id; renderGpus(); showDlg(); return $("save").focus({ preventScroll: true }); }
+    draft = ""; draftBody = null; draftMsg = "";
+    editing = id; hf = null; showAll = 0; sampOpen = false; provGPUs = {}; provVols = {};
     var n = ++pickSeq;
     $("d-title").textContent = $("d-title").title = m.display_name ? "Edit " + m.display_name : "Edit model"; // the ID box below names it
     if (!m.display_name) $("d-title").appendChild(el("span", "sr")).textContent = " " + m.id;
@@ -1911,10 +1882,9 @@
   }
 
   // fill puts a model's settings in the form; refreshHF then adds what the repo says.
-  function fill(m) {
+  function fill(m, autoParsers) {
     var pid = m.provider || "deepinfra";
     syncProviderOptions(pid);
-    curProv = $("f-provider").value;
     $("f-id").value = m.id || "";
     $("f-name").value = m.display_name || "";
     $("f-repo").value = m.hf_repo || "";
@@ -1929,7 +1899,9 @@
     $("f-quant-text").value = m.quantization || "";
     $("f-tool").title = "";
     $("f-tool").value = m.tool_parser || "";
+    $("f-tool").toggleAttribute("data-auto", !!(autoParsers && autoParsers.tool));
     $("f-reason").value = m.reasoning_parser || "";
+    $("f-reason").toggleAttribute("data-auto", !!(autoParsers && autoParsers.reason));
     $("f-think").checked = !!m.enable_thinking;
     $("f-guard").value = m.loop_guard || "off";
     $("f-maxin").value = m.max_input_tokens || "";
@@ -1945,8 +1917,15 @@
   }
 
   function syncRuntime() {
-    var pid = $("f-provider").value || "deepinfra", self = isSelfHosted(pid), rt = $("f-runtime").value || "vllm", sgl = self && rt === "sglang";
-    $("f-image").placeholder = RUNTIME_IMG[rt] || RUNTIME_IMG.vllm;
+    var pid = $("f-provider").value || "deepinfra", self = isSelfHosted(pid), rt = $("f-runtime").value || "vllm", sgl = self && rt === "sglang", h = hf || {};
+    if (self && $("f-disk").hasAttribute("data-auto")) $("f-disk").value = h.weights > 0 ? Math.ceil((h.weights * 1.15 + (sgl ? 60 : 45)) / 10) * 10 : "";
+    syncParserLists(sgl);
+    if (hf) {
+      if ($("f-tool").hasAttribute("data-auto")) $("f-tool").value = autoParser(h.tool, sgl);
+      if ($("f-reason").hasAttribute("data-auto")) $("f-reason").value = autoParser(h.reason, sgl);
+    }
+    $("f-tool").title = sgl ? (h.toolTip ? h.toolTip + " " : "") + "SGLang tool-call parser name (or auto)" : (h.toolTip || "");
+    $("f-reason").title = sgl ? "SGLang reasoning parser name (or auto)" : "";
     $("f-spec-box").hidden = sgl;
     $("f-samp-sec").hidden = sgl;
     $("f-sglang-note").hidden = !sgl;
@@ -1969,10 +1948,6 @@
       $("f-volume-l").textContent = meta.volLabel || "Volume ID";
       $("f-volume").placeholder = meta.volPlaceholder || "optional";
       $("f-volume-help").textContent = meta.volHelp || "";
-      if ($("f-disk").hasAttribute("data-auto")) {
-        var sug = suggestedDiskGB((hf || {}).weights, $("f-runtime").value || "vllm");
-        $("f-disk").value = sug || "";
-      }
       $("f-disk").title = (hf || {}).weights ? "~" + Math.round(hf.weights) + " GB weights + image and cache headroom" : "";
     } else {
       ["f-disk", "f-image", "f-volume"].forEach(function (id) { valid($(id)); });
@@ -2001,7 +1976,7 @@
     $("f-spec-json").value = sp ? JSON.stringify(sp) : "";
   }
   function refreshHF() {
-    var h = hf || {}, cur = Number($("f-ctx").getAttribute("data-val")) || 0, max = h.max || 0;
+    var h = hf || {}, cur = Number($("f-ctx").getAttribute("data-val")) || 0, max = h.max || 0, self = isSelfHosted($("f-provider").value);
     // Context: powers of two up to the repo's maximum, plus the current value.
     var cs = [8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576].filter(function (c) { return !max || c < max; });
     if (max) cs.push(max);
@@ -2011,13 +1986,16 @@
     $("f-ctx").innerHTML = cs.map(function (c) { return '<option value="' + c + '"' + (c === cur ? " selected" : "") + ">" + (c === max ? ctxName(c) : fmtCtx(c)) + (c === max ? " (max)" : "") + "</option>"; }).join("");
     $("f-think-box").hidden = hf && hf.found ? !(h.think && h.reason) : !$("f-think").checked; // without a reasoning parser the thinking lands in the reply // unread: keep what the model has
     var qv = $("f-quant").getAttribute("data-val") || "", qs = QUANTS.slice();
-    if (qv && qs.indexOf(qv) < 0) qs.unshift(qv);
+    if (!self && qv && qs.indexOf(qv) < 0) {
+      var was = editing && findModel(editing);
+      if (was && !isSelfHosted(was.provider) && qv === was.quantization) qs.unshift(qv);
+      else { qv = ""; $("f-quant").setAttribute("data-val", ""); }
+    }
     var qTip = h.quant ? "Auto: " + h.quant + ", from the repo" : "";
     $("f-quant").title = qTip;
     $("f-quant-text").title = qTip;
     $("f-quant").innerHTML = '<option value="">Auto</option>' + qs.map(function (q) { return "<option" + (q === qv ? " selected" : "") + ">" + esc(q) + "</option>"; }).join("");
     $("f-name").placeholder = "Same as ID";
-    $("f-tool").title = h.toolTip || "";
     var any = GEN.some(function (g) { return h.gen && h.gen[g[0]] != null; });
     $("f-samp-l").textContent = "Sampling";
     $("f-samp-l").title = "Blank uses " + (any || !hf ? "the repo's default" : "vLLM's default");
@@ -2033,9 +2011,11 @@
   }
   $("f-quant").addEventListener("change", function () { this.setAttribute("data-val", this.value); $("f-quant-text").value = this.value; });
   $("f-quant-text").addEventListener("input", function () { $("f-quant").setAttribute("data-val", this.value.trim()); });
+  ["f-tool", "f-reason"].forEach(function (id) { $(id).addEventListener("input", function () { this.removeAttribute("data-auto"); }); });
   $("f-provider").addEventListener("change", function () {
     var box = $("f-gpus"), prev = curProv, next = this.value;
     provGPUs[prev] = { sel: JSON.parse(box.getAttribute("data-sel") || "[]"), auto: box.hasAttribute("data-auto") };
+    if (isSelfHosted(prev)) provVols[prev] = $("f-volume").value;
     curProv = next;
     if (provGPUs[next]) {
       box.setAttribute("data-sel", JSON.stringify(provGPUs[next].sel));
@@ -2044,28 +2024,17 @@
       box.setAttribute("data-sel", "[]");
       box.setAttribute("data-auto", "1");
     }
+    $("f-volume").value = isSelfHosted(next) ? (provVols[next] || "") : "";
     showAll = 0;
     editOwn = null;
     $("f-gpu-custom").value = "";
     valid($("f-gpu-custom"));
     valid($("f-gpus"));
+    valid($("f-volume"));
     if (isSelfHosted(next) && !$("f-disk").value) $("f-disk").setAttribute("data-auto", "1");
-    if (!isSelfHosted(next)) {
-      var qv = $("f-quant-text").value.trim();
-      $("f-quant").setAttribute("data-val", qv);
-      refreshHF();
-      return;
-    }
-    syncProvider();
-    renderGpus();
+    refreshHF();
   });
-  $("f-runtime").addEventListener("change", function () {
-    if ($("f-disk").hasAttribute("data-auto")) {
-      var sug = suggestedDiskGB((hf || {}).weights, this.value);
-      $("f-disk").value = sug || "";
-    }
-    syncRuntime();
-  });
+  $("f-runtime").addEventListener("change", syncRuntime);
   $("f-disk").addEventListener("input", function () { this.removeAttribute("data-auto"); });
   // keepPlace runs fn and holds the form's height only by what keeps n where it was (scrolling would clamp).
   function keepPlace(n, fn) {
@@ -2109,9 +2078,13 @@
       editOwn = null; // the old repo's problem: the new size line (and why the repo was followed) shows
       $("f-quant").setAttribute("data-val", fl.quant || ""); // the old repo's quantization would refuse to load
       $("f-quant-text").value = fl.quant || "";
-      var self = isSelfHosted($("f-provider").value);
-      $("f-tool").value = (self ? fl.tool : known(TOOL_PARSERS, fl.tool)) || h.tool;
-      $("f-reason").value = (self ? fl.reason : known(REASON_PARSERS, fl.reason)) || h.reason;
+      var self = isSelfHosted($("f-provider").value), sgl = self && $("f-runtime").value === "sglang";
+      var pTool = pastedParser(fl.tool, TOOL_PARSERS, SGL_TOOL_PARSERS, self, sgl);
+      var pReason = pastedParser(fl.reason, REASON_PARSERS, SGL_REASON_PARSERS, self, sgl);
+      $("f-tool").value = pTool || autoParser(h.tool, sgl);
+      $("f-tool").toggleAttribute("data-auto", !pTool);
+      $("f-reason").value = pReason || autoParser(h.reason, sgl);
+      $("f-reason").toggleAttribute("data-auto", !pReason);
       $("f-think").checked = h.thinkOn;
       $("f-rev").value = fl.rev || ""; // not the old repo's commit
       if (fl.context) $("f-ctx").setAttribute("data-val", fl.context);
@@ -2179,27 +2152,16 @@
     return h.weights ? h.weights * 1.1 + h.kv * Number($("f-ctx").value) + 2 : 0;
   }
   function gpuGB(g, pid) {
-    if (g && typeof g === "object") {
-      if (Number(g.memory_gb) > 0) return Number(g.memory_gb);
-      g = g.name;
-    } else if (pid) {
-      var info = gpuInfo(pid, g);
-      if (info && Number(info.memory_gb) > 0) return Number(info.memory_gb);
-    }
-    var m = /^(\d+)x.*-(\d+)GB$/i.exec(String(g || ""));
+    if (Number(g && g.memory_gb) > 0) return Number(g.memory_gb);
+    if (isSelfHosted(pid)) return 0; // DeepInfra omits memory_gb; Nebius names carry VM RAM, not VRAM
+    var m = /^(\d+)x.*-(\d+)GB$/i.exec(String(g && g.name || ""));
     return m ? +m[1] * +m[2] : 0;
   }
   function emptyCatalogHTML(pid) {
     var p = prov(pid);
-    if (!p.configured) {
-      return '<span class="sub">' + esc(pid === "nebius" ? "No Nebius credentials; " : "No " + p.label + " key; ") + '<button type="button" class="link" data-open-settings="' + esc(pid) + '">add in Settings</button>.</span>';
-    }
-    if (isProvAuthErr(pid, p.error)) {
-      return '<span class="sub">' + esc(pid === "nebius" ? "Nebius credentials rejected; " : p.label + " key rejected; ") + '<button type="button" class="link" data-open-settings="' + esc(pid) + '">fix in Settings</button>.</span>';
-    }
-    if (pid === "nebius" && (isNebiusProjErr(p.error) || !S.nebiusProject)) {
-      return '<span class="sub">No Nebius project ID; <button type="button" class="link" data-open-settings="nebius-project">add in Settings</button>.</span>';
-    }
+    if (!p.configured) return '<span class="sub">No ' + esc(credName(pid)) + "; " + settingsLink(pid, "add in Settings") + ".</span>";
+    if (isProvAuthErr(pid, p.error)) return '<span class="sub">' + esc(credName(pid)) + " rejected; " + settingsLink(pid, "fix in Settings") + ".</span>";
+    if (pid === "nebius" && (isNebiusProjErr(p.error) || !S.nebiusProject)) return '<span class="sub">No Nebius project ID; ' + settingsLink("nebius-project", "add in Settings") + ".</span>";
     if (p.error) return '<span class="sub" title="' + esc(p.error) + '">' + esc(errText({ message: p.error }, pid)) + "</span>";
     return '<span class="sub">' + esc(p.label) + " listed no GPUs; retry soon.</span>";
   }
@@ -2208,24 +2170,25 @@
   function renderGpus() {
     var box = $("f-gpus"), pid = $("f-provider").value || "deepinfra", pv = prov(pid), catalog = pv.gpus || [];
     var sel = JSON.parse(box.getAttribute("data-sel") || "[]"), gb = need();
-    var fits = function (g) { var mem = gpuGB(g); return !gb || !mem || mem * 0.9 >= gb; };
-    var all = catalog.slice().sort(function (a, b) { return a.usd_per_hour - b.usd_per_hour; });
+    var fits = function (g) { var mem = gpuGB(g, pid); return !gb || !mem || mem * 0.9 >= gb; };
+    var gpuFam = function (n) { return String(n || "").replace(/^\d+x/, "").split("/")[0]; };
+    var all = catalog.slice();
     sel.forEach(function (n) { if (!gpuInfo(pid, n)) all.push({ name: n, usd_per_hour: 0, missing: true }); });
-    all.sort(function (a, b) { return (fits(b) ? 1 : 0) - (fits(a) ? 1 : 0) || a.usd_per_hour - b.usd_per_hour; });
+    all.sort(function (a, b) { return (fits(b) ? 1 : 0) - (fits(a) ? 1 : 0) || cmpPrice(a.usd_per_hour, b.usd_per_hour); });
     if (box.hasAttribute("data-auto")) {
       var fam = {};
       sel = [];
       if (gb) all.filter(fits).forEach(function (g) { // size unknown: nothing to go on, so pick none
-        var f = g.name.replace(/^\d+x/, "");
+        var f = gpuFam(g.name);
         if (sel.length < 3 && !fam[f] && !((hf || {}).hopper && /A100/i.test(f))) { fam[f] = 1; sel.push(g.name); }
       });
       // Include a type that has one free now, if any fits.
-      var free = gb && all.filter(function (g) { return fits(g) && g.available && !fam[g.name.replace(/^\d+x/, "")] && !((hf || {}).hopper && /A100/i.test(g.name)); })[0];
+      var free = gb && all.filter(function (g) { return fits(g) && g.available && !fam[gpuFam(g.name)] && !((hf || {}).hopper && /A100/i.test(g.name)); })[0];
       if (free && !sel.some(function (n) { return (gpuInfo(pid, n) || {}).available; })) sel[Math.min(sel.length, 2)] = free.name;
       box.setAttribute("data-sel", JSON.stringify(sel));
     }
     var level = function (g) { return sel.indexOf(g.name) >= 0 ? 0 : !fits(g) ? 3 : 2; }; // picked; the others that fit; those that may not
-    all.sort(function (a, b) { return level(a) - level(b) || a.usd_per_hour - b.usd_per_hour; }); // reveal order: expanding only adds chips at the end
+    all.sort(function (a, b) { return level(a) - level(b) || cmpPrice(a.usd_per_hour, b.usd_per_hour); }); // reveal order: expanding only adds chips at the end
     box._levels = all.map(level);
     var shown = all.filter(function (g) { return level(g) <= showAll; }), hidden = all.length - shown.length;
     var nextL = Math.min.apply(null, all.map(level).filter(function (l) { return l > showAll; }).concat(3));
@@ -2234,10 +2197,10 @@
     var brk = false;
     box.innerHTML = shown.map(function (g) {
       var pre = !brk && level(g) === 3 && shown.some(function (x) { return level(x) < 3; }) ? (brk = true, '<span class="brk" aria-hidden="true"></span>') : "";
-      var disp = g.label || short(g.name), mem = gpuGB(g);
+      var disp = g.label || short(g.name), mem = gpuGB(g, pid);
       var tip = !fits(g) ? "May not fit ~" + Math.round(gb) + " GB" + (mem ? " (" + mem + " GB)" : "") : g.available || g.missing ? (g.label && g.label !== g.name ? g.name + (mem ? " · " + mem + " GB" : "") : mem ? mem + " GB" : "") : "None free right now";
       return pre + '<button type="button" class="chip' + (g.available || g.missing ? "" : " busy") + '" aria-pressed="' + (sel.indexOf(g.name) >= 0) + '" data-gpu="' + esc(g.name) + '"' + (tip ? ' title="' + esc(tip) + '"' : "") + ">" + esc(disp) +
-        ' <span class="p">' + (g.missing ? (catalog.length ? "not listed" : "") : money(g.usd_per_hour)) + "</span>" + "</button>";
+        ' <span class="p">' + (g.missing ? (catalog.length ? "not listed" : "") : g.usd_per_hour > 0 ? money(g.usd_per_hour) : "price unknown") + "</span>" + "</button>";
     }).join("") + (hidden ? '<button type="button" class="chip" data-more="1">+' + nextCount + " more</button>" : "") +
       (!all.length ? emptyCatalogHTML(pid) : "");
     var customBox = $("f-gpu-custom-box");
@@ -2250,7 +2213,7 @@
     }
     if (foc) { var f = box.querySelector('[data-gpu="' + CSS.escape(foc) + '"]') || box.querySelector("button"); if (f) f.focus(); }
     var badSel = gb && sel.some(function (n) { var g = gpuInfo(pid, n); return g && !fits(g); });
-    var h = hf || {}, none = gb && all.length && !all.some(fits), maxGB = Math.max.apply(null, all.map(function (g) { return gpuGB(g) * 0.9; }).concat(0));
+    var h = hf || {}, none = gb && all.length && !all.some(fits), maxGB = Math.max.apply(null, all.map(function (g) { return gpuGB(g, pid) * 0.9; }).concat(0));
     var tooBig = none && h.weights && h.weights * 1.1 + 2 > maxGB; // even the smallest context can't fit
     $("f-why").classList.toggle("warn", !!(h.gated || h.from || h.toolTip || none || badSel));
     set($("f-why"), "title", [h.from ? (h.fromWhy ? "Picked for " + h.from + "." : h.from + " is gated; the plugin sends no Hugging Face token.") : "", h.toolTip || ""].filter(Boolean).join(" "));
@@ -2264,17 +2227,17 @@
   function addCustomGpu() {
     var inp = $("f-gpu-custom"), raw = inp.value.trim(), pid = $("f-provider").value || "deepinfra";
     if (!raw) return true;
-    var hint = (PROV_META[pid] && PROV_META[pid].gpuHint) || "1xH200-141GB";
+    var meta = PROV_META[pid] || {}, hint = meta.gpuHint || "1xH200-141GB";
     var parts = raw.split(",").map(function (s) { return s.trim(); }).filter(Boolean);
     var parsed = [];
     for (var i = 0; i < parts.length; i++) {
-      var m = /^(\d+)x(.+)$/.exec(parts[i]);
-      if (!m || !(Number(m[1]) > 0) || !m[2].trim()) {
-        mark(inp, "GPU must be <count>x<name>, e.g. " + hint + ".");
+      var m = /^(\d+)x(.+)$/.exec(parts[i]), rest = m && m[2].trim();
+      if (!m || !(Number(m[1]) > 0) || !rest || (meta.gpuPreset && !/^[^\/\s]+\/[^\/\s]+$/.test(rest))) {
+        mark(inp, "GPU must be " + (meta.gpuPreset ? "<count>x<platform>/<preset>" : "<count>x<name>") + ", e.g. " + hint + ".");
         inp.focus();
         return false;
       }
-      parsed.push(m[1] + "x" + m[2].trim());
+      parsed.push(m[1] + "x" + rest);
     }
     var box = $("f-gpus"), sel = JSON.parse(box.getAttribute("data-sel") || "[]");
     parsed.forEach(function (g) { if (sel.indexOf(g) < 0) sel.push(g); });
@@ -2287,15 +2250,14 @@
     renderGpus();
     return true;
   }
-  $("f-gpu-add").addEventListener("click", function () { addCustomGpu(); });
+  $("f-gpu-add").addEventListener("click", addCustomGpu);
   $("f-gpu-custom").addEventListener("keydown", function (e) { if (e.key === "Enter") { e.preventDefault(); addCustomGpu(); } });
   $("f-gpus").addEventListener("click", function (e) {
     var openSet = e.target.closest("[data-open-settings]");
     if (openSet) {
       var target = openSet.getAttribute("data-open-settings");
-      if (!editing) { draft = "add"; draftBody = formSnapshot(); }
-      else draft = editing;
-      addAfterKey = target === "nebius-project" ? "nebius" : target;
+      draft = editing || "add"; draftBody = null; draftMsg = "";
+      resumeTarget = target === "nebius-project" ? "nebius" : target;
       noRefocus = true;
       dlg.close();
       return setTimeout(function () { openSettings(target); });
@@ -2355,7 +2317,7 @@
     if (!$("f-gpu-custom-box").hidden && $("f-gpu-custom").value.trim() && !addCustomGpu()) return null;
     var sel = JSON.parse($("f-gpus").getAttribute("data-sel") || "[]");
     var gb = need();
-    if (!sel.length && gb && catalog.length && !catalog.some(function (g) { return !gpuGB(g) || gpuGB(g) * 0.9 >= gb; })) return bad("f-gpus", $("f-why").textContent);
+    if (!sel.length && gb && catalog.length && !catalog.some(function (g) { return !gpuGB(g, pid) || gpuGB(g, pid) * 0.9 >= gb; })) return bad("f-gpus", $("f-why").textContent);
     if (!sel.length) {
       if (!catalog.length) return bad("f-gpu-custom", !pv.configured ? missingCredText(pid) : pv.error ? errText({ message: pv.error }, pid) : "Enter at least one GPU.");
       return bad("f-gpus", "Select at least one GPU.");
@@ -2428,7 +2390,7 @@
   function fieldCanon(o, k) {
     var p = (o && o.provider) || "deepinfra";
     if (k === "provider") return p;
-    if (k === "runtime") return p === "deepinfra" ? "" : (o.runtime || "vllm");
+    if (k === "runtime") return !isSelfHosted(p) ? "" : (o.runtime || "vllm");
     if (k === "disk_gb") return Number(o && o.disk_gb) || null;
     return o ? o[k] : undefined;
   }
@@ -2443,7 +2405,7 @@
     if (!body) return;
     var was = editing, m = was && findModel(was), redo = m && redeploys(m, body);
     if (redo && m.status !== "scaled-to-zero") {
-      var cs = prov(body.provider).cold_start || "~5-10 min", oldProv = (m.provider || "deepinfra");
+      var cs = coldStart(body.provider), oldProv = (m.provider || "deepinfra");
       var q = body.provider !== oldProv
         ? "Saving switches " + was + " to " + provLabel(body.provider) + " and deletes its " + provLabel(oldProv) + " deployment; the next request starts a new one (" + cs + "). Save?"
         : "Saving deletes " + was + "'s deployment; the next request starts a new one (" + cs + "). Save?";
@@ -2481,7 +2443,7 @@
       if (/model ID is taken/.test(t)) return bad("f-id", t);
       if (err.kind === "ban" || err.kind === "hdr") load(); // the banner it points to
       if (err.kind === "key") { // the key box is behind the dialog: keep the form, reopened once a key is accepted
-        draft = was || "add"; draftBody = was ? null : body; draftMsg = was ? "" : "Not added; retry.";
+        draft = was || "add"; draftBody = null; draftMsg = "";
         dMsg(was ? "Not saved; save again." : "Not added; retry.", "err");
         unlock();
         noRefocus = true;
@@ -2497,8 +2459,7 @@
         lostAdd = "";
         var now = findModel(body.id), here = dlg.open && dlgSession === session;
         var same = function (k) {
-          var a = now[k], b = body[k];
-          if (k === "provider" || k === "runtime" || k === "disk_gb") { a = fieldCanon(now, k); b = fieldCanon(body, k); }
+          var a = fieldCanon(now, k), b = fieldCanon(body, k);
           if (k === "loop_guard") { a = a || "off"; b = b || "off"; }
           if (k === "max_batch_size" || k === "max_input_tokens") { a = a || 0; b = b || 0; }
           return canon(a) === canon(b);
@@ -2538,6 +2499,7 @@
   $("remove").addEventListener("click", function () { var id = editing; if (confirmRemove(id)) dlg.close(); });
   var focusAfter = "", noRefocus = false;
   dlg.addEventListener("close", function () {
+    if (dlg.open) return; // a queued close from before a quick reopen
     var id = editing || focusAfter, li = !noRefocus && id && rowOf(id);
     focusAfter = "";
     $("form").style.minHeight = ""; $("form").classList.remove("held"); $("d-body").inert = false; $("save").disabled = false;
