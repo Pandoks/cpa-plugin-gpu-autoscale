@@ -1,11 +1,7 @@
 package main
 
 import (
-	"crypto/rand"
-	"crypto/rsa"
-	"crypto/x509"
 	"encoding/json"
-	"encoding/pem"
 	"fmt"
 	"net/http"
 	"os"
@@ -122,12 +118,15 @@ func TestModelValidate(t *testing.T) {
 func newTestStore(t *testing.T) *store {
 	t.Helper()
 	return &store{
-		models:       map[string]*Model{},
-		lastUsed:     map[string]int64{},
-		runStart:     map[string]int64{},
-		failedGPUs:   map[string]map[string]int64{},
-		provisionErr: map[string]string{},
-		path:         filepath.Join(t.TempDir(), "state.json"),
+		models:          map[string]*Model{},
+		lastUsed:        map[string]int64{},
+		runStart:        map[string]int64{},
+		lastRunning:     map[string]int64{},
+		createUncertain: map[string]int64{},
+		failedGPUs:      map[string]map[string]int64{},
+		provisionErr:    map[string]string{},
+		idLocks:         map[string]*sync.Mutex{},
+		path:            filepath.Join(t.TempDir(), "state.json"),
 	}
 }
 
@@ -202,11 +201,7 @@ func TestStoreActivity(t *testing.T) {
 
 func TestApplyConfigDefaults(t *testing.T) {
 	origConfig := getConfig()
-	t.Cleanup(func() {
-		configMu.Lock()
-		configCache = origConfig
-		configMu.Unlock()
-	})
+	t.Cleanup(func() { restoreConfig(origConfig) })
 
 	cfg := applyConfigYAML(nil)
 	if cfg.IdleMinutes != defaultIdleMinutes {
@@ -387,7 +382,7 @@ func TestMatchDIDeployment(t *testing.T) {
 		{"deleting status ignored", &Model{ID: "m", DeployID: "DEP-DELING", DeployName: "Pandoks/deleting-m"}, ""},
 	}
 	for _, c := range cases {
-		dep := matchDIDeployment(all, c.model)
+		dep := matchDeepInfraDeployment(all, c.model)
 		gotID := ""
 		if dep != nil {
 			gotID = dep.ID
@@ -435,11 +430,13 @@ func TestRankGPUs(t *testing.T) {
 		{Name: "1xH200-141GB", USDPerHour: 2.69, Available: true},
 		{Name: "2xA100-80GB", USDPerHour: 1.78, Available: true},
 		{Name: "1xRTXPRO6000-96GB", USDPerHour: 1.78, Available: true},
+		{Name: "1xUnpriced-A", USDPerHour: 0, Available: true},
+		{Name: "1xUnpriced-B", USDPerHour: 0, Available: true},
 	}
-	wanted := []string{"2xH200-141GB", "1xB300-270GB", "1xRTXPRO6000-96GB", "1xH200-141GB", "2xA100-80GB", "8xB200-180GB"}
+	wanted := []string{"1xUnpriced-A", "2xH200-141GB", "1xB300-270GB", "1xRTXPRO6000-96GB", "1xH200-141GB", "2xA100-80GB", "1xUnpriced-B", "8xB200-180GB"}
 	got := rankGPUs(wanted, catalog, map[string]bool{"1xH200-141GB": true})
-	// Unavailable, recently failed and unknown GPUs drop out; equal prices keep the wanted order.
-	want := []string{"1xRTXPRO6000-96GB", "2xA100-80GB", "2xH200-141GB"}
+	// Unavailable, recently failed and unknown GPUs drop out; equal prices keep wanted order; unknown price (0) ranks last.
+	want := []string{"1xRTXPRO6000-96GB", "2xA100-80GB", "2xH200-141GB", "1xUnpriced-A", "1xUnpriced-B"}
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Errorf("rankGPUs=%v want %v", got, want)
 	}
@@ -560,8 +557,7 @@ func TestClearFailedGPUs(t *testing.T) {
 	}
 }
 
-// Failed GPU starts survive a GPU-list-only edit and are cleared when the deployment settings change.
-// The model has no live deployment (no DeployID), so updateModelResponse makes no provider call.
+// Failed GPU starts survive GPU-list edits and clear when deployment settings change.
 func TestUpdateModelKeepsFailedGPUsUnlessSettingsChange(t *testing.T) {
 	orig := modelStore
 	t.Cleanup(func() { modelStore = orig })
@@ -578,7 +574,6 @@ func TestUpdateModelKeepsFailedGPUsUnlessSettingsChange(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			s := newTestStore(t)
-			s.idLocks = map[string]*sync.Mutex{}
 			modelStore = s
 			// GPU is set, as after a deployment, so removing it from the list counts as needing a redeploy.
 			fixture := &Model{ID: "m", HFRepo: "O/M", GPUs: []string{"1xH200-141GB", "2xA100-80GB"}, GPU: "1xH200-141GB", Context: 1024}
@@ -606,7 +601,6 @@ func TestUpdateModelKeepsFailedGPUsWhenPersistFails(t *testing.T) {
 	t.Cleanup(func() { modelStore = orig })
 	now := time.Now().Unix()
 	s := newTestStore(t)
-	s.idLocks = map[string]*sync.Mutex{}
 	modelStore = s
 	fixture := &Model{ID: "m", HFRepo: "O/M", GPUs: []string{"1xH200-141GB", "2xA100-80GB"}, GPU: "1xH200-141GB", Context: 1024}
 	fixture.normalize()
@@ -630,7 +624,6 @@ func TestListModelsReturnsMaxBatchSize(t *testing.T) {
 	orig := modelStore
 	t.Cleanup(func() { modelStore = orig })
 	s := newTestStore(t)
-	s.idLocks = map[string]*sync.Mutex{}
 	modelStore = s
 	fixture := &Model{ID: "m", HFRepo: "O/M", GPUs: []string{"1xH200-141GB"}, Context: 1024, MaxBatchSize: 128}
 	fixture.normalize()
@@ -690,7 +683,6 @@ func TestMaxInputTokens(t *testing.T) {
 	old := modelStore
 	t.Cleanup(func() { modelStore = old })
 	modelStore = newTestStore(t)
-	modelStore.idLocks = map[string]*sync.Mutex{}
 	if err := modelStore.add(&Model{ID: "m", HFRepo: "O/M", GPUs: []string{"1xA100-80GB"}, Context: 1 << 20, MaxInputTokens: 1000}); err != nil {
 		t.Fatal(err)
 	}
@@ -817,26 +809,7 @@ func TestLegacyMigrationAndCredentials(t *testing.T) {
 		t.Fatalf("legacy key=%q want legacy-di-key", got)
 	}
 
-	// Build a valid multi-line Nebius service-account credentials JSON so strict provider validation passes too.
-	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
-	der, err := x509.MarshalPKCS8PrivateKey(privateKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
-	nebiusCredentialJSON, _ := json.MarshalIndent(map[string]any{
-		"subject-credentials": map[string]string{
-			"alg":         "RS256",
-			"private-key": string(pemBytes),
-			"kid":         "publickey-test123",
-			"iss":         "serviceaccount-test123",
-			"sub":         "serviceaccount-test123",
-		},
-	}, "", "  ")
-	nebiusCredential := string(nebiusCredentialJSON)
+	nebiusCredential := testNebiusCredentialJSON(t, testNebiusRSAKey(t), false, "publickey-test123", "serviceaccount-test123", "serviceaccount-test123")
 	nebiusBody, _ := json.Marshal(map[string]string{"provider": providerNebius, "api_key": nebiusCredential})
 
 	cases := []struct {
@@ -900,7 +873,6 @@ func TestEndpointKeyAbsentFromManagementResponses(t *testing.T) {
 	})
 
 	s := newTestStore(t)
-	s.idLocks = map[string]*sync.Mutex{}
 	modelStore = s
 	loadCredentials(s.path)
 

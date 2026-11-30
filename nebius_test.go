@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"crypto"
 	"crypto/ecdsa"
@@ -13,10 +12,12 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -35,7 +36,7 @@ func testNebiusRSAKey(t *testing.T) *rsa.PrivateKey {
 	return key
 }
 
-func testNebiusCredJSON(t *testing.T, key *rsa.PrivateKey, pkcs1 bool, kid, iss, sub string) string {
+func testNebiusCredentialJSON(t *testing.T, key *rsa.PrivateKey, pkcs1 bool, kid, iss, sub string) string {
 	t.Helper()
 	var pemBytes []byte
 	if pkcs1 {
@@ -53,7 +54,7 @@ func testNebiusCredJSON(t *testing.T, key *rsa.PrivateKey, pkcs1 bool, kid, iss,
 			Bytes: der,
 		})
 	}
-	raw, err := json.Marshal(map[string]any{
+	raw, err := json.MarshalIndent(map[string]any{
 		"subject-credentials": map[string]string{
 			"alg":         "RS256",
 			"private-key": string(pemBytes),
@@ -61,15 +62,11 @@ func testNebiusCredJSON(t *testing.T, key *rsa.PrivateKey, pkcs1 bool, kid, iss,
 			"iss":         iss,
 			"sub":         sub,
 		},
-	})
+	}, "", "  ")
 	if err != nil {
-		t.Fatalf("marshal creds: %v", err)
+		t.Fatalf("marshal credentials: %v", err)
 	}
 	return string(raw)
-}
-
-func snapshotConfig() pluginConfig {
-	return getConfig()
 }
 
 func restoreConfig(cfg pluginConfig) {
@@ -78,51 +75,40 @@ func restoreConfig(cfg pluginConfig) {
 	configMu.Unlock()
 }
 
-func setNebiusTestState(t *testing.T, cred, projectID string) {
+func setNebiusTestState(t *testing.T, credential, projectID string) {
 	t.Helper()
-	origDir, origCreds := snapshotCredentials()
-	origCfg := snapshotConfig()
+	origDir, origCredentials := snapshotCredentials()
+	origConfig := getConfig()
 	t.Cleanup(func() {
-		restoreCredentials(origDir, origCreds)
-		restoreConfig(origCfg)
+		restoreCredentials(origDir, origCredentials)
+		restoreConfig(origConfig)
 	})
 	vals := map[string]string{}
-	if cred != "" {
-		vals[providerNebius] = cred
+	if credential != "" {
+		vals[providerNebius] = credential
 	}
 	restoreCredentials(t.TempDir(), vals)
-	cfg := origCfg
+	cfg := origConfig
 	cfg.NebiusProjectID = projectID
 	restoreConfig(cfg)
 }
 
-func testClientHTTPDo(client *http.Client, ctx context.Context, method, rawURL string, headers map[string][]string, body []byte) (*pluginapi.HTTPResponse, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	req, err := http.NewRequestWithContext(ctx, method, rawURL, bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	for k, vals := range headers {
-		for _, v := range vals {
-			req.Header.Add(k, v)
+func newTestNebiusProvider(t *testing.T, projectID string, handler http.HandlerFunc) (*nebiusProvider, *httptest.Server) {
+	t.Helper()
+	key := testNebiusRSAKey(t)
+	credential := testNebiusCredentialJSON(t, key, false, "publickey-1", "serviceaccount-1", "serviceaccount-1")
+	setNebiusTestState(t, credential, projectID)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/token" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "tok-test", "expires_in": 3600})
+			return
 		}
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, err
-	}
-	return &pluginapi.HTTPResponse{
-		StatusCode: resp.StatusCode,
-		Headers:    resp.Header,
-		Body:       respBody,
-	}, nil
+		handler(w, r)
+	}))
+	t.Cleanup(server.Close)
+	p := &nebiusProvider{baseURL: server.URL, tokenURL: server.URL + "/token", do: testHTTPDo}
+	return p, server
 }
 
 func TestNebiusValidateCredential(t *testing.T) {
@@ -137,8 +123,8 @@ func TestNebiusValidateCredential(t *testing.T) {
 	pkcs8DER, _ := x509.MarshalPKCS8PrivateKey(rsaKey)
 	pkcs8PEM := string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8DER}))
 
-	makeJSON := func(sc map[string]string) string {
-		b, _ := json.Marshal(map[string]any{"subject-credentials": sc})
+	makeJSON := func(subject map[string]string) string {
+		b, _ := json.Marshal(map[string]any{"subject-credentials": subject})
 		return string(b)
 	}
 
@@ -148,8 +134,8 @@ func TestNebiusValidateCredential(t *testing.T) {
 		raw     string
 		wantErr bool
 	}{
-		{"valid PKCS8", testNebiusCredJSON(t, rsaKey, false, "publickey-1", "serviceaccount-1", "serviceaccount-1"), false},
-		{"valid PKCS1", testNebiusCredJSON(t, rsaKey, true, "publickey-1", "serviceaccount-1", "serviceaccount-1"), false},
+		{"valid PKCS8", testNebiusCredentialJSON(t, rsaKey, false, "publickey-1", "serviceaccount-1", "serviceaccount-1"), false},
+		{"valid PKCS1", testNebiusCredentialJSON(t, rsaKey, true, "publickey-1", "serviceaccount-1", "serviceaccount-1"), false},
 		{"valid omitted alg", makeJSON(map[string]string{"private-key": pkcs8PEM, "kid": "k1", "iss": "sa1", "sub": "sa1"}), false},
 		{"empty", "   ", true},
 		{"not json", "not-json", true},
@@ -163,11 +149,11 @@ func TestNebiusValidateCredential(t *testing.T) {
 		{"corrupt PEM DER", makeJSON(map[string]string{"alg": "RS256", "private-key": "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n", "kid": "k1", "iss": "sa1", "sub": "sa1"}), true},
 	}
 
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			err := p.validateCredential(c.raw)
-			if (err != nil) != c.wantErr {
-				t.Errorf("validateCredential() err=%v wantErr=%v", err, c.wantErr)
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			err := p.validateCredential(testCase.raw)
+			if (err != nil) != testCase.wantErr {
+				t.Errorf("validateCredential() err=%v wantErr=%v", err, testCase.wantErr)
 			}
 		})
 	}
@@ -175,49 +161,68 @@ func TestNebiusValidateCredential(t *testing.T) {
 
 func TestNebiusMissingConfigMakesNoHTTP(t *testing.T) {
 	key := testNebiusRSAKey(t)
-	validCred := testNebiusCredJSON(t, key, false, "publickey-1", "serviceaccount-1", "serviceaccount-1")
+	validCredential := testNebiusCredentialJSON(t, key, false, "publickey-1", "serviceaccount-1", "serviceaccount-1")
 
 	var hits atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
 		w.WriteHeader(http.StatusInternalServerError)
 	}))
-	defer srv.Close()
+	defer server.Close()
 
-	p := &nebiusProvider{baseURL: srv.URL, tokenURL: srv.URL + "/token", do: testHTTPDo}
-	m := &Model{ID: "m1", Provider: providerNebius, HFRepo: "O/M", DiskGB: 100, DeployID: "aiendpoint-1", DeployName: "m1-a"}
+	p := &nebiusProvider{baseURL: server.URL, tokenURL: server.URL + "/token", do: testHTTPDo}
+	modelByID := &Model{ID: "m1", Provider: providerNebius, HFRepo: "O/M", DiskGB: 100, DeployID: "aiendpoint-1", DeployName: "m1-a"}
+	modelByName := &Model{ID: "m1", Provider: providerNebius, HFRepo: "O/M", DiskGB: 100, DeployName: "m1-a"}
 	dep := &deployment{ID: "aiendpoint-1"}
 
 	cases := []struct {
-		name      string
-		cred      string
-		projectID string
-		wantErr   string
+		name       string
+		credential string
+		projectID  string
+		wantErr    string
+		allOps     bool
 	}{
-		{"missing credential and project", "", "", "Nebius API key not configured"},
-		{"missing credential with project", "", "project-e001", "Nebius API key not configured"},
-		{"missing project with credential", validCred, "", "Nebius project id not configured"},
+		{"missing credential and project", "", "", "Nebius API key not configured", true},
+		{"missing credential with project", "", "project-e001", "Nebius API key not configured", true},
+		{"missing project with credential", validCredential, "", "Nebius project id not configured", false},
 	}
 
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			setNebiusTestState(t, c.cred, c.projectID)
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			setNebiusTestState(t, testCase.credential, testCase.projectID)
 			before := hits.Load()
 
 			ops := []struct {
 				op  string
 				err error
 			}{
-				{"status", func() error { _, err := p.status("", []*Model{m}); return err }()},
-				{"create", func() error { _, err := p.create("", m, "1xgpu-b300-sxm/1gpu-24vcpu-346gb"); return err }()},
-				{"start", p.start("", m, dep)},
-				{"stop", p.stop("", m, dep)},
-				{"remove", p.remove("", m, "aiendpoint-1")},
+				{"status by name", func() error { _, err := p.status("", []*Model{modelByName}); return err }()},
+				{"create", func() error { _, err := p.create("", modelByName, "1xgpu-b300-sxm/1gpu-24vcpu-346gb"); return err }()},
 				{"gpus", func() error { _, err := p.gpus("", nil, true); return err }()},
 			}
-			for _, o := range ops {
-				if o.err == nil || o.err.Error() != c.wantErr {
-					t.Errorf("%s err=%v want %q", o.op, o.err, c.wantErr)
+			if testCase.allOps {
+				ops = append(ops,
+					struct {
+						op  string
+						err error
+					}{"status by id", func() error { _, err := p.status("", []*Model{modelByID}); return err }()},
+					struct {
+						op  string
+						err error
+					}{"start", p.start("", modelByID, dep)},
+					struct {
+						op  string
+						err error
+					}{"stop", p.stop("", modelByID, dep)},
+					struct {
+						op  string
+						err error
+					}{"remove", p.remove("", modelByID, "aiendpoint-1")},
+				)
+			}
+			for _, item := range ops {
+				if item.err == nil || item.err.Error() != testCase.wantErr {
+					t.Errorf("%s err=%v want %q", item.op, item.err, testCase.wantErr)
 				}
 			}
 			if got := hits.Load() - before; got != 0 {
@@ -229,8 +234,8 @@ func TestNebiusMissingConfigMakesNoHTTP(t *testing.T) {
 
 func TestNebiusTokenExchangeReuseAndRefresh(t *testing.T) {
 	key := testNebiusRSAKey(t)
-	cred := testNebiusCredJSON(t, key, true, "publickey-abc", "serviceaccount-xyz", "serviceaccount-xyz")
-	setNebiusTestState(t, cred, "project-e001")
+	credential := testNebiusCredentialJSON(t, key, true, "publickey-abc", "serviceaccount-xyz", "serviceaccount-xyz")
+	setNebiusTestState(t, credential, "project-e001")
 
 	var (
 		mu             sync.Mutex
@@ -242,12 +247,12 @@ func TestNebiusTokenExchangeReuseAndRefresh(t *testing.T) {
 		lastJWT        string
 	)
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/oauth2/token/exchange":
 			body, _ := io.ReadAll(r.Body)
-			if ct := r.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/x-www-form-urlencoded") {
-				t.Errorf("token Content-Type=%q want application/x-www-form-urlencoded", ct)
+			if contentType := r.Header.Get("Content-Type"); !strings.HasPrefix(contentType, "application/x-www-form-urlencoded") {
+				t.Errorf("token Content-Type=%q want application/x-www-form-urlencoded", contentType)
 			}
 			form, err := url.ParseQuery(string(body))
 			if err != nil {
@@ -255,15 +260,14 @@ func TestNebiusTokenExchangeReuseAndRefresh(t *testing.T) {
 			}
 			mu.Lock()
 			tokenCalls++
-			n := tokenCalls
-			activeToken = "iam-tok-" + string(rune('0'+n))
-			tok := activeToken
+			activeToken = "iam-tok-" + strconv.Itoa(tokenCalls)
+			token := activeToken
 			lastForm = form
 			lastJWT = form.Get("subject_token")
 			mu.Unlock()
 
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"access_token":      tok,
+				"access_token":      token,
 				"issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
 				"token_type":        "Bearer",
 				"expires_in":        43200,
@@ -290,178 +294,169 @@ func TestNebiusTokenExchangeReuseAndRefresh(t *testing.T) {
 			w.WriteHeader(http.StatusNotFound)
 		}
 	}))
-	defer srv.Close()
+	defer server.Close()
 
-	p := &nebiusProvider{baseURL: srv.URL, tokenURL: srv.URL + "/oauth2/token/exchange", do: testHTTPDo}
+	p := &nebiusProvider{baseURL: server.URL, tokenURL: server.URL + "/oauth2/token/exchange", do: testHTTPDo}
 	m := &Model{ID: "m1", DeployID: "ep-1"}
 
-	// First call exchanges a signed JWT and caches the access token.
-	if _, err := p.status("", []*Model{m}); err != nil {
-		t.Fatalf("first status: %v", err)
-	}
+	t.Run("initial exchange verifies RS256 JWT and caches token", func(t *testing.T) {
+		if _, err := p.status("", []*Model{m}); err != nil {
+			t.Fatalf("first status: %v", err)
+		}
 
-	mu.Lock()
-	form := lastForm
-	jwtStr := lastJWT
-	tc := tokenCalls
-	mu.Unlock()
+		mu.Lock()
+		form := lastForm
+		jwtStr := lastJWT
+		tokenCount := tokenCalls
+		mu.Unlock()
 
-	if tc != 1 {
-		t.Fatalf("tokenCalls=%d want 1", tc)
-	}
-	if form.Get("grant_type") != "urn:ietf:params:oauth:grant-type:token-exchange" ||
-		form.Get("requested_token_type") != "urn:ietf:params:oauth:token-type:access_token" ||
-		form.Get("subject_token_type") != "urn:ietf:params:oauth:token-type:jwt" {
-		t.Fatalf("unexpected token-exchange form: %v", form)
-	}
+		if tokenCount != 1 {
+			t.Fatalf("tokenCalls=%d want 1", tokenCount)
+		}
+		if form.Get("grant_type") != "urn:ietf:params:oauth:grant-type:token-exchange" ||
+			form.Get("requested_token_type") != "urn:ietf:params:oauth:token-type:access_token" ||
+			form.Get("subject_token_type") != "urn:ietf:params:oauth:token-type:jwt" {
+			t.Fatalf("unexpected token-exchange form: %v", form)
+		}
 
-	// Independently verify JWT header, claims, short expiry, and RS256 signature against the public key.
-	parts := strings.Split(jwtStr, ".")
-	if len(parts) != 3 {
-		t.Fatalf("JWT parts=%d want 3", len(parts))
-	}
-	hdrBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
-	if err != nil {
-		t.Fatalf("decode JWT header: %v", err)
-	}
-	payBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
-	if err != nil {
-		t.Fatalf("decode JWT payload: %v", err)
-	}
-	sigBytes, err := base64.RawURLEncoding.DecodeString(parts[2])
-	if err != nil {
-		t.Fatalf("decode JWT sig: %v", err)
-	}
-	digest := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
-	if err := rsa.VerifyPKCS1v15(&key.PublicKey, crypto.SHA256, digest[:], sigBytes); err != nil {
-		t.Fatalf("RS256 signature did not verify: %v", err)
-	}
-	var hdr map[string]any
-	_ = json.Unmarshal(hdrBytes, &hdr)
-	if hdr["alg"] != "RS256" || hdr["typ"] != "JWT" || hdr["kid"] != "publickey-abc" {
-		t.Errorf("JWT header=%v", hdr)
-	}
-	var claims map[string]any
-	_ = json.Unmarshal(payBytes, &claims)
-	if claims["iss"] != "serviceaccount-xyz" || claims["sub"] != "serviceaccount-xyz" {
-		t.Errorf("JWT claims=%v", claims)
-	}
-	if _, hasAud := claims["aud"]; hasAud {
-		t.Errorf("JWT claims unexpectedly included aud: %v", claims["aud"])
-	}
-	iat, _ := claims["iat"].(float64)
-	exp, _ := claims["exp"].(float64)
-	if ttl := exp - iat; ttl < 60 || ttl > 600 {
-		t.Errorf("JWT exp-iat=%v want short expiry (60..600s)", ttl)
-	}
+		parts := strings.Split(jwtStr, ".")
+		if len(parts) != 3 {
+			t.Fatalf("JWT parts=%d want 3", len(parts))
+		}
+		headerBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
+		if err != nil {
+			t.Fatalf("decode JWT header: %v", err)
+		}
+		payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
+		if err != nil {
+			t.Fatalf("decode JWT payload: %v", err)
+		}
+		signatureBytes, err := base64.RawURLEncoding.DecodeString(parts[2])
+		if err != nil {
+			t.Fatalf("decode JWT signature: %v", err)
+		}
+		digest := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
+		if err := rsa.VerifyPKCS1v15(&key.PublicKey, crypto.SHA256, digest[:], signatureBytes); err != nil {
+			t.Fatalf("RS256 signature did not verify: %v", err)
+		}
+		var header map[string]any
+		_ = json.Unmarshal(headerBytes, &header)
+		if header["alg"] != "RS256" || header["typ"] != "JWT" || header["kid"] != "publickey-abc" {
+			t.Errorf("JWT header=%v", header)
+		}
+		var claims map[string]any
+		_ = json.Unmarshal(payloadBytes, &claims)
+		if claims["iss"] != "serviceaccount-xyz" || claims["sub"] != "serviceaccount-xyz" {
+			t.Errorf("JWT claims=%v", claims)
+		}
+		if _, hasAud := claims["aud"]; hasAud {
+			t.Errorf("JWT claims unexpectedly included aud: %v", claims["aud"])
+		}
+		iat, _ := claims["iat"].(float64)
+		exp, _ := claims["exp"].(float64)
+		if ttl := exp - iat; ttl < 60 || ttl > 600 {
+			t.Errorf("JWT exp-iat=%v want short expiry (60..600s)", ttl)
+		}
+	})
 
-	// Second call reuses the cached token with zero additional token exchanges.
-	if _, err := p.status("", []*Model{m}); err != nil {
-		t.Fatalf("second status: %v", err)
-	}
-	mu.Lock()
-	tc = tokenCalls
-	mu.Unlock()
-	if tc != 1 {
-		t.Errorf("cached token not reused: tokenCalls=%d want 1", tc)
-	}
+	t.Run("reuses cached token", func(t *testing.T) {
+		if _, err := p.status("", []*Model{m}); err != nil {
+			t.Fatalf("second status: %v", err)
+		}
+		mu.Lock()
+		tokenCount := tokenCalls
+		mu.Unlock()
+		if tokenCount != 1 {
+			t.Errorf("cached token not reused: tokenCalls=%d want 1", tokenCount)
+		}
+	})
 
-	// Token nearing expiry refreshes proactively without waiting for a 401.
-	p.tokenMu.Lock()
-	p.tokenRefreshAt = time.Now().Add(-time.Second)
-	p.tokenMu.Unlock()
-	if _, err := p.status("", []*Model{m}); err != nil {
-		t.Fatalf("status after proactive refresh: %v", err)
-	}
-	mu.Lock()
-	tc = tokenCalls
-	mu.Unlock()
-	if tc != 2 {
-		t.Errorf("proactive refresh: tokenCalls=%d want 2", tc)
-	}
+	t.Run("proactively refreshes before expiry", func(t *testing.T) {
+		p.tokenMu.Lock()
+		p.tokenRefreshAt = time.Now().Add(-time.Second)
+		p.tokenMu.Unlock()
+		if _, err := p.status("", []*Model{m}); err != nil {
+			t.Fatalf("status after proactive refresh: %v", err)
+		}
+		mu.Lock()
+		tokenCount := tokenCalls
+		mu.Unlock()
+		if tokenCount != 2 {
+			t.Errorf("proactive refresh: tokenCalls=%d want 2", tokenCount)
+		}
+	})
 
-	// Server invalidates the old token -> client refreshes on 401 and retries once.
-	mu.Lock()
-	activeToken = "revoked"
-	apiBefore := apiCalls
-	mu.Unlock()
-	if _, err := p.status("", []*Model{m}); err != nil {
-		t.Fatalf("status after 401 refresh: %v", err)
-	}
-	mu.Lock()
-	tc = tokenCalls
-	ac := apiCalls - apiBefore
-	mu.Unlock()
-	if tc != 3 || ac != 2 {
-		t.Errorf("after 401 refresh: tokenCalls=%d want 3, apiCallsDelta=%d want 2", tc, ac)
-	}
+	t.Run("refreshes once on 401 and retries", func(t *testing.T) {
+		mu.Lock()
+		activeToken = "revoked"
+		apiBefore := apiCalls
+		mu.Unlock()
+		if _, err := p.status("", []*Model{m}); err != nil {
+			t.Fatalf("status after 401 refresh: %v", err)
+		}
+		mu.Lock()
+		tokenCount := tokenCalls
+		apiCount := apiCalls - apiBefore
+		mu.Unlock()
+		if tokenCount != 3 || apiCount != 2 {
+			t.Errorf("after 401 refresh: tokenCalls=%d want 3, apiCallsDelta=%d want 2", tokenCount, apiCount)
+		}
+	})
 
-	// Persistent 401 refreshes only once and surfaces nebius 401 error (no infinite loop).
-	mu.Lock()
-	rejectAllToken = true
-	apiBefore = apiCalls
-	mu.Unlock()
-	_, err = p.status("", []*Model{m})
-	if err == nil || !strings.HasPrefix(err.Error(), "nebius 401: ") {
-		t.Fatalf("persistent 401 err=%v want nebius 401", err)
-	}
-	mu.Lock()
-	tc = tokenCalls
-	ac = apiCalls - apiBefore
-	rejectAllToken = false
-	mu.Unlock()
-	if tc != 4 || ac != 2 {
-		t.Errorf("persistent 401 should retry once: tokenCalls=%d want 4, apiCallsDelta=%d want 2", tc, ac)
-	}
+	t.Run("persistent 401 retries only once", func(t *testing.T) {
+		mu.Lock()
+		rejectAllToken = true
+		apiBefore := apiCalls
+		mu.Unlock()
+		_, err := p.status("", []*Model{m})
+		if err == nil || !strings.HasPrefix(err.Error(), "nebius 401: ") {
+			t.Fatalf("persistent 401 err=%v want nebius 401", err)
+		}
+		mu.Lock()
+		tokenCount := tokenCalls
+		apiCount := apiCalls - apiBefore
+		rejectAllToken = false
+		mu.Unlock()
+		if tokenCount != 4 || apiCount != 2 {
+			t.Errorf("persistent 401 should retry once: tokenCalls=%d want 4, apiCallsDelta=%d want 2", tokenCount, apiCount)
+		}
+	})
 
-	// resetCache drops the cached token so the next call fetches a fresh token.
-	p.resetCache()
-	if _, err := p.status("", []*Model{m}); err != nil {
-		t.Fatalf("status after resetCache: %v", err)
-	}
-	mu.Lock()
-	tc = tokenCalls
-	mu.Unlock()
-	if tc != 5 {
-		t.Errorf("after resetCache: tokenCalls=%d want 5", tc)
-	}
+	t.Run("resetCache forces fresh token exchange", func(t *testing.T) {
+		p.resetCache()
+		if _, err := p.status("", []*Model{m}); err != nil {
+			t.Fatalf("status after resetCache: %v", err)
+		}
+		mu.Lock()
+		tokenCount := tokenCalls
+		mu.Unlock()
+		if tokenCount != 5 {
+			t.Errorf("after resetCache: tokenCalls=%d want 5", tokenCount)
+		}
+	})
 }
 
 func TestNebiusCreate(t *testing.T) {
-	key := testNebiusRSAKey(t)
-	cred := testNebiusCredJSON(t, key, false, "publickey-1", "serviceaccount-1", "serviceaccount-1")
-	setNebiusTestState(t, cred, "project-e00create")
-
 	var (
-		mu       sync.Mutex
-		lastBody map[string]any
-		opResp   map[string]any
+		mu                sync.Mutex
+		lastBody          map[string]any
+		operationResponse map[string]any
 	)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/token":
-			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "tok-create", "expires_in": 3600})
-		case "/ai/v1/endpoints":
-			if r.Method != "POST" {
-				w.WriteHeader(http.StatusMethodNotAllowed)
-				return
-			}
-			var decoded map[string]any
-			if err := json.NewDecoder(r.Body).Decode(&decoded); err != nil {
-				t.Errorf("decode create body: %v", err)
-			}
-			mu.Lock()
-			lastBody = decoded
-			resp := opResp
-			mu.Unlock()
-			_ = json.NewEncoder(w).Encode(resp)
-		default:
+	p, _ := newTestNebiusProvider(t, "project-e00create", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "POST" || r.URL.Path != "/ai/v1/endpoints" {
 			w.WriteHeader(http.StatusNotFound)
+			return
 		}
-	}))
-	defer srv.Close()
-
-	p := &nebiusProvider{baseURL: srv.URL, tokenURL: srv.URL + "/token", do: testHTTPDo}
+		var decoded map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&decoded); err != nil {
+			t.Errorf("decode create body: %v", err)
+		}
+		mu.Lock()
+		lastBody = decoded
+		resp := operationResponse
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(resp)
+	})
 
 	cases := []struct {
 		name           string
@@ -502,7 +497,6 @@ func TestNebiusCreate(t *testing.T) {
 				`--override-generation-config '{"presence_penalty":1.5}'`,
 				"--port 8000",
 				"--served-model-name glm-vllm",
-				"--api-key ep-secret-vllm",
 			},
 			wantPlatform:  "gpu-b300-sxm",
 			wantPreset:    "1gpu-24vcpu-346gb",
@@ -541,7 +535,6 @@ func TestNebiusCreate(t *testing.T) {
 				"--reasoning-parser glm45",
 				`--default-chat-template-kwargs '{"enable_thinking":true}'`,
 				"--served-model-name red-snow",
-				"--api-key ep-secret-sglang",
 				"--disable-cuda-graph",
 			},
 			wantPlatform:  "gpu-rtx6000",
@@ -552,17 +545,17 @@ func TestNebiusCreate(t *testing.T) {
 		},
 	}
 
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
 			mu.Lock()
-			opResp = map[string]any{"id": "op-123", "resourceId": "aiendpoint-" + c.model.ID}
+			operationResponse = map[string]any{"resourceId": "aiendpoint-" + testCase.model.ID}
 			mu.Unlock()
 
-			dep, err := p.create("", c.model, c.gpu)
+			dep, err := p.create("", testCase.model, testCase.gpu)
 			if err != nil {
 				t.Fatalf("create: %v", err)
 			}
-			if dep.ID != "aiendpoint-"+c.model.ID || dep.Name != c.model.DeployName || dep.Status != "deploying" || dep.GPU != c.gpu {
+			if dep.ID != "aiendpoint-"+testCase.model.ID || dep.Name != testCase.model.DeployName || dep.Status != "deploying" || dep.GPU != testCase.gpu {
 				t.Fatalf("created dep=%+v", dep)
 			}
 
@@ -570,104 +563,107 @@ func TestNebiusCreate(t *testing.T) {
 			body := lastBody
 			mu.Unlock()
 
-			meta, _ := body["metadata"].(map[string]any)
-			if meta["parentId"] != "project-e00create" || meta["name"] != c.model.DeployName {
-				t.Errorf("metadata=%v", meta)
+			metadata, _ := body["metadata"].(map[string]any)
+			if metadata["parentId"] != "project-e00create" || metadata["name"] != testCase.model.DeployName {
+				t.Errorf("metadata=%v", metadata)
 			}
 			spec, _ := body["spec"].(map[string]any)
-			if spec["image"] != c.wantImage || spec["containerCommand"] != c.wantCmd {
+			if spec["image"] != testCase.wantImage || spec["containerCommand"] != testCase.wantCmd {
 				t.Errorf("image=%v cmd=%v", spec["image"], spec["containerCommand"])
 			}
 			argsStr, _ := spec["args"].(string)
-			for _, sub := range c.wantArgsSubstr {
-				if !strings.Contains(argsStr, sub) {
-					t.Errorf("args missing %q:\n%s", sub, argsStr)
+			for _, substring := range testCase.wantArgsSubstr {
+				if !strings.Contains(argsStr, substring) {
+					t.Errorf("args missing %q:\n%s", substring, argsStr)
 				}
 			}
-			if spec["authToken"] != c.model.EndpointKey {
-				t.Errorf("authToken=%v want %q", spec["authToken"], c.model.EndpointKey)
+			if strings.Contains(argsStr, "--api-key") || strings.Contains(argsStr, testCase.model.EndpointKey) {
+				t.Errorf("Nebius args must not include --api-key or endpoint key: %s", argsStr)
 			}
-			if spec["platform"] != c.wantPlatform || spec["preset"] != c.wantPreset {
+			if spec["authToken"] != testCase.model.EndpointKey {
+				t.Errorf("authToken=%v want %q", spec["authToken"], testCase.model.EndpointKey)
+			}
+			if spec["platform"] != testCase.wantPlatform || spec["preset"] != testCase.wantPreset {
 				t.Errorf("hardware platform=%v preset=%v", spec["platform"], spec["preset"])
 			}
 			disk, _ := spec["disk"].(map[string]any)
-			if disk["type"] != "NETWORK_SSD" || disk["sizeBytes"] != c.wantDiskBytes {
-				t.Errorf("disk=%v want NETWORK_SSD / %s", disk, c.wantDiskBytes)
+			if disk["type"] != "NETWORK_SSD" || disk["sizeBytes"] != testCase.wantDiskBytes {
+				t.Errorf("disk=%v want NETWORK_SSD / %s", disk, testCase.wantDiskBytes)
 			}
-			if spec["shmSizeBytes"] != c.wantShmBytes || spec["publicIp"] != false || spec["preemptible"] != false {
+			if spec["shmSizeBytes"] != testCase.wantShmBytes || spec["publicIp"] != false || spec["preemptible"] != false {
 				t.Errorf("shm=%v publicIp=%v preemptible=%v", spec["shmSizeBytes"], spec["publicIp"], spec["preemptible"])
 			}
 			ports, _ := spec["ports"].([]any)
 			if len(ports) != 1 {
 				t.Fatalf("ports=%v want 1 port", ports)
 			}
-			port0, _ := ports[0].(map[string]any)
-			if port0["containerPort"] != float64(8000) || port0["protocol"] != "HTTP" {
-				t.Errorf("port=%v", port0)
-			}
-			envs, _ := spec["environmentVariables"].([]any)
-			if len(envs) != 1 {
-				t.Fatalf("envs=%v want 1", envs)
-			}
-			env0, _ := envs[0].(map[string]any)
-			if env0["name"] != "HF_HOME" || env0["value"] != "/hf-cache/huggingface" {
-				t.Errorf("env0=%v", env0)
+			port, _ := ports[0].(map[string]any)
+			if port["containerPort"] != float64(8000) || port["protocol"] != "HTTP" {
+				t.Errorf("port=%v", port)
 			}
 
-			vols, hasVols := spec["volumes"].([]any)
-			if c.wantVolume == "" {
-				if hasVols && len(vols) > 0 {
-					t.Errorf("unexpected volumes when model has no volume: %v", vols)
+			envs, _ := spec["environmentVariables"].([]any)
+			volumes, hasVolumes := spec["volumes"].([]any)
+			if testCase.wantVolume == "" {
+				if len(envs) != 0 {
+					t.Errorf("unexpected environmentVariables without volume: %v", envs)
+				}
+				if hasVolumes && len(volumes) > 0 {
+					t.Errorf("unexpected volumes when model has no volume: %v", volumes)
 				}
 			} else {
-				if len(vols) != 1 {
-					t.Fatalf("volumes=%v want 1 mount", vols)
+				if len(envs) != 1 {
+					t.Fatalf("envs=%v want 1", envs)
 				}
-				v0, _ := vols[0].(map[string]any)
-				if v0["source"] != c.wantVolume || v0["containerPath"] != "/hf-cache" || v0["mode"] != "READ_WRITE" {
-					t.Errorf("volume0=%v", v0)
+				envEntry, _ := envs[0].(map[string]any)
+				if envEntry["name"] != "HF_HOME" || envEntry["value"] != "/hf-cache/huggingface" {
+					t.Errorf("envEntry=%v", envEntry)
+				}
+				if len(volumes) != 1 {
+					t.Fatalf("volumes=%v want 1 mount", volumes)
+				}
+				volume, _ := volumes[0].(map[string]any)
+				if volume["source"] != testCase.wantVolume || volume["containerPath"] != "/hf-cache" || volume["mode"] != "READ_WRITE" {
+					t.Errorf("volume=%v", volume)
 				}
 			}
 		})
 	}
 
-	// Reject invalid GPU config without platform/preset and surface failed Operation status.
-	if _, err := p.create("", &Model{ID: "bad", DiskGB: 100}, "1xB300"); err == nil {
-		t.Error("expected error for GPU missing platform/preset")
-	}
+	t.Run("invalid GPU format and failed create operation", func(t *testing.T) {
+		if _, err := p.create("", &Model{ID: "bad", DiskGB: 100, DeployName: "bad-1"}, "1xB300"); err == nil {
+			t.Error("expected error for GPU missing platform/preset")
+		}
 
-	mu.Lock()
-	opResp = map[string]any{
-		"id": "op-fail",
-		"status": map[string]any{
-			"code":    8,
-			"message": "quota exceeded",
-			"details": []map[string]any{
-				{
-					"code": "QuotaFailure",
-					"quotaFailure": map[string]any{
-						"violations": []map[string]any{
-							{"quota": "compute.instance.gpu.b300", "limit": "0", "requested": "1", "region": "us-north1"},
+		mu.Lock()
+		operationResponse = map[string]any{
+			"status": map[string]any{
+				"code":    8,
+				"message": "quota exceeded",
+				"details": []map[string]any{
+					{
+						"code": "QuotaFailure",
+						"quotaFailure": map[string]any{
+							"violations": []map[string]any{
+								{"quota": "compute.instance.gpu.b300", "limit": "0", "requested": "1", "region": "us-north1"},
+							},
 						},
 					},
 				},
 			},
-		},
-	}
-	mu.Unlock()
-	if _, err := p.create("", &Model{ID: "qfail", HFRepo: "O/M", DiskGB: 100}, "1xgpu-b300-sxm/1gpu-24vcpu-346gb"); err == nil || !strings.Contains(err.Error(), "compute.instance.gpu.b300") {
-		t.Errorf("failed operation err=%v want quota violation detail", err)
-	}
+		}
+		mu.Unlock()
+		_, err := p.create("", &Model{ID: "qfail", HFRepo: "O/M", DiskGB: 100, DeployName: "qfail-1"}, "1xgpu-b300-sxm/1gpu-24vcpu-346gb")
+		if err == nil || !strings.Contains(err.Error(), "compute.instance.gpu.b300") {
+			t.Errorf("failed operation err=%v want quota violation detail", err)
+		}
+	})
 }
 
 func TestNebiusStatusAndReadiness(t *testing.T) {
-	key := testNebiusRSAKey(t)
-	cred := testNebiusCredJSON(t, key, false, "publickey-1", "serviceaccount-1", "serviceaccount-1")
-	setNebiusTestState(t, cred, "project-e00stat")
-
 	var readyCode atomic.Int32
 	var readyHits atomic.Int32
-	readySrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	readyServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		readyHits.Add(1)
 		if r.URL.Path != "/v1/models" || r.Header.Get("Authorization") != "Bearer ep-key-1" {
 			w.WriteHeader(http.StatusUnauthorized)
@@ -675,7 +671,7 @@ func TestNebiusStatusAndReadiness(t *testing.T) {
 		}
 		w.WriteHeader(int(readyCode.Load()))
 	}))
-	defer readySrv.Close()
+	defer readyServer.Close()
 
 	var (
 		mu        sync.Mutex
@@ -683,49 +679,43 @@ func TestNebiusStatusAndReadiness(t *testing.T) {
 		byName    = map[string]map[string]any{}
 	)
 
-	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	p, _ := newTestNebiusProvider(t, "project-e00stat", func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.URL.Path == "/token":
-			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "tok-stat", "expires_in": 3600})
 		case r.Method == "POST" && r.URL.Path == "/ai/v1/endpoints/stop":
-			_ = json.NewEncoder(w).Encode(map[string]any{"id": "op-stop", "resourceId": "ep-cache"})
+			_ = json.NewEncoder(w).Encode(map[string]any{"resourceId": "ep-cache"})
 		case r.URL.Path == "/ai/v1/endpoints/get-by-name":
 			if r.URL.Query().Get("parentId") != "project-e00stat" {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
 			mu.Lock()
-			ep, ok := byName[r.URL.Query().Get("name")]
+			endpoint, ok := byName[r.URL.Query().Get("name")]
 			mu.Unlock()
 			if !ok {
 				w.WriteHeader(http.StatusNotFound)
 				return
 			}
-			_ = json.NewEncoder(w).Encode(ep)
+			_ = json.NewEncoder(w).Encode(endpoint)
 		case strings.HasPrefix(r.URL.Path, "/ai/v1/endpoints/"):
 			id := strings.TrimPrefix(r.URL.Path, "/ai/v1/endpoints/")
 			mu.Lock()
-			ep, ok := endpoints[id]
+			endpoint, ok := endpoints[id]
 			mu.Unlock()
 			if !ok {
 				w.WriteHeader(http.StatusNotFound)
 				return
 			}
-			_ = json.NewEncoder(w).Encode(ep)
+			_ = json.NewEncoder(w).Encode(endpoint)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
-	}))
-	defer apiSrv.Close()
-
-	do := func(ctx context.Context, cb, method, rawURL string, headers map[string][]string, body []byte) (*pluginapi.HTTPResponse, error) {
-		if strings.HasPrefix(rawURL, readySrv.URL) {
-			return testClientHTTPDo(readySrv.Client(), ctx, method, rawURL, headers, body)
+	})
+	p.do = func(ctx context.Context, cb, method, rawURL string, headers map[string][]string, body []byte) (*pluginapi.HTTPResponse, error) {
+		if strings.HasPrefix(rawURL, readyServer.URL) {
+			return testClientHTTPDo(readyServer.Client(), ctx, method, rawURL, headers, body)
 		}
 		return testHTTPDo(ctx, cb, method, rawURL, headers, body)
 	}
-
-	p := &nebiusProvider{baseURL: apiSrv.URL, tokenURL: apiSrv.URL + "/token", do: do}
 
 	cases := []struct {
 		name           string
@@ -741,18 +731,18 @@ func TestNebiusStatusAndReadiness(t *testing.T) {
 		{
 			name:         "RUNNING ready picks https URL over http",
 			state:        "RUNNING",
-			publicURLs:   []string{"http://plain.example", readySrv.URL + "/"},
+			publicURLs:   []string{"http://plain.example", readyServer.URL + "/"},
 			readyStatus:  http.StatusOK,
 			wantStatus:   "running",
-			wantEndpoint: readySrv.URL,
+			wantEndpoint: readyServer.URL,
 		},
 		{
 			name:         "RUNNING not ready returns initializing",
 			state:        "RUNNING",
-			publicURLs:   []string{readySrv.URL},
+			publicURLs:   []string{readyServer.URL},
 			readyStatus:  http.StatusServiceUnavailable,
 			wantStatus:   "initializing",
-			wantEndpoint: readySrv.URL,
+			wantEndpoint: readyServer.URL,
 		},
 		{
 			name:        "RUNNING without https URL returns initializing",
@@ -765,7 +755,7 @@ func TestNebiusStatusAndReadiness(t *testing.T) {
 		{name: "STARTING", state: "STARTING", wantStatus: "deploying"},
 		{name: "IMAGE_PULLING", state: "IMAGE_PULLING", wantStatus: "downloading"},
 		{name: "STOPPED", state: "STOPPED", wantStatus: "stopped"},
-		{name: "STOPPING", state: "STOPPING", wantStatus: "stopped"},
+		{name: "STOPPING", state: "STOPPING", wantStatus: "stopping"},
 		{
 			name:  "ERROR with stateDetails",
 			state: "ERROR",
@@ -787,24 +777,24 @@ func TestNebiusStatusAndReadiness(t *testing.T) {
 		{name: "DELETING omitted", state: "DELETING", wantNil: true},
 	}
 
-	for i, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			epID := "ep-case-" + string(rune('a'+i))
+	for i, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			endpointID := "ep-case-" + string(rune('a'+i))
 			p.ready.reset()
-			readyCode.Store(c.readyStatus)
+			readyCode.Store(testCase.readyStatus)
 
 			statusObj := map[string]any{
-				"state":           c.state,
-				"publicEndpoints": c.publicURLs,
+				"state":           testCase.state,
+				"publicEndpoints": testCase.publicURLs,
 			}
-			if c.stateDetails != nil {
-				statusObj["stateDetails"] = c.stateDetails
+			if testCase.stateDetails != nil {
+				statusObj["stateDetails"] = testCase.stateDetails
 			}
 			mu.Lock()
-			endpoints[epID] = map[string]any{
+			endpoints[endpointID] = map[string]any{
 				"metadata": map[string]any{
-					"id":        epID,
-					"name":      "m-" + epID,
+					"id":        endpointID,
+					"name":      "m-" + endpointID,
 					"updatedAt": "2026-11-30T12:00:00Z",
 				},
 				"spec": map[string]any{
@@ -815,25 +805,25 @@ func TestNebiusStatusAndReadiness(t *testing.T) {
 			}
 			mu.Unlock()
 
-			deps, err := p.status("", []*Model{{ID: "m1", DeployID: epID, EndpointKey: "ep-key-1"}})
+			deps, err := p.status("", []*Model{{ID: "m1", DeployID: endpointID, EndpointKey: "ep-key-1"}})
 			if err != nil {
 				t.Fatalf("status: %v", err)
 			}
 			dep := deps["m1"]
-			if c.wantNil {
+			if testCase.wantNil {
 				if dep != nil {
 					t.Fatalf("got dep=%+v want nil", dep)
 				}
 				return
 			}
 			if dep == nil {
-				t.Fatalf("got nil dep want status=%s", c.wantStatus)
+				t.Fatalf("got nil dep want status=%s", testCase.wantStatus)
 			}
-			if dep.Status != c.wantStatus {
-				t.Errorf("status=%q want %q", dep.Status, c.wantStatus)
+			if dep.Status != testCase.wantStatus {
+				t.Errorf("status=%q want %q", dep.Status, testCase.wantStatus)
 			}
-			if dep.Endpoint != c.wantEndpoint {
-				t.Errorf("endpoint=%q want %q", dep.Endpoint, c.wantEndpoint)
+			if dep.Endpoint != testCase.wantEndpoint {
+				t.Errorf("endpoint=%q want %q", dep.Endpoint, testCase.wantEndpoint)
 			}
 			if dep.GPU != "1xgpu-b300-sxm/1gpu-24vcpu-346gb" {
 				t.Errorf("gpu=%q want 1xgpu-b300-sxm/1gpu-24vcpu-346gb", dep.GPU)
@@ -841,82 +831,76 @@ func TestNebiusStatusAndReadiness(t *testing.T) {
 			if dep.UpdatedAt != time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC).Unix() {
 				t.Errorf("updatedAt=%d", dep.UpdatedAt)
 			}
-			if c.wantFailSubstr != "" && !strings.Contains(dep.FailReason, c.wantFailSubstr) {
-				t.Errorf("failReason=%q want substring %q", dep.FailReason, c.wantFailSubstr)
+			if testCase.wantFailSubstr != "" && !strings.Contains(dep.FailReason, testCase.wantFailSubstr) {
+				t.Errorf("failReason=%q want substring %q", dep.FailReason, testCase.wantFailSubstr)
 			}
 		})
 	}
 
-	// Name lookup (when only DeployName is recorded), 404 = nil, and unprovisioned model skipped.
-	mu.Lock()
-	byName["m-orphan-1"] = map[string]any{
-		"metadata": map[string]any{"id": "ep-found-by-name", "name": "m-orphan-1"},
-		"status":   map[string]any{"state": "PROVISIONING"},
-	}
-	mu.Unlock()
-	deps, err := p.status("", []*Model{
-		{ID: "by-name", DeployName: "m-orphan-1"},
-		{ID: "gone-id", DeployID: "ep-does-not-exist"},
-		{ID: "gone-name", DeployName: "no-such-name"},
-		{ID: "unprovisioned"},
+	t.Run("name lookup, 404 gone, and unprovisioned skipped", func(t *testing.T) {
+		mu.Lock()
+		byName["m-orphan-1"] = map[string]any{
+			"metadata": map[string]any{"id": "ep-found-by-name", "name": "m-orphan-1"},
+			"status":   map[string]any{"state": "PROVISIONING"},
+		}
+		mu.Unlock()
+		deps, err := p.status("", []*Model{
+			{ID: "by-name", DeployName: "m-orphan-1"},
+			{ID: "gone-id", DeployID: "ep-does-not-exist"},
+			{ID: "gone-name", DeployName: "no-such-name"},
+			{ID: "unprovisioned"},
+		})
+		if err != nil {
+			t.Fatalf("mixed status: %v", err)
+		}
+		if deps["by-name"] == nil || deps["by-name"].ID != "ep-found-by-name" || deps["by-name"].Status != "deploying" {
+			t.Errorf("by-name dep=%+v", deps["by-name"])
+		}
+		if deps["gone-id"] != nil || deps["gone-name"] != nil || deps["unprovisioned"] != nil {
+			t.Errorf("gone/unprovisioned should be absent: %+v", deps)
+		}
+		if readyHits.Load() == 0 {
+			t.Error("expected readiness probe to have been invoked")
+		}
 	})
-	if err != nil {
-		t.Fatalf("mixed status: %v", err)
-	}
-	if deps["by-name"] == nil || deps["by-name"].ID != "ep-found-by-name" || deps["by-name"].Status != "deploying" {
-		t.Errorf("by-name dep=%+v", deps["by-name"])
-	}
-	if deps["gone-id"] != nil || deps["gone-name"] != nil || deps["unprovisioned"] != nil {
-		t.Errorf("gone/unprovisioned should be absent: %+v", deps)
-	}
-	if readyHits.Load() == 0 {
-		t.Error("expected readiness probe to have been invoked")
-	}
 
-	// Readiness cache reuses a positive probe, and stop() invalidates it so a subsequent 503 reports initializing.
-	p.ready.reset()
-	readyCode.Store(http.StatusOK)
-	mu.Lock()
-	endpoints["ep-cache"] = map[string]any{
-		"metadata": map[string]any{"id": "ep-cache", "name": "m-cache"},
-		"status":   map[string]any{"state": "RUNNING", "publicEndpoints": []string{readySrv.URL}},
-	}
-	mu.Unlock()
-	hitsBefore := readyHits.Load()
-	mCache := &Model{ID: "m-cache", DeployID: "ep-cache", EndpointKey: "ep-key-1"}
-	if deps, err := p.status("", []*Model{mCache}); err != nil || deps["m-cache"].Status != "running" {
-		t.Fatalf("first ready status=(%+v,%v) want running", deps["m-cache"], err)
-	}
-	if deps, err := p.status("", []*Model{mCache}); err != nil || deps["m-cache"].Status != "running" {
-		t.Fatalf("cached ready status=(%+v,%v) want running", deps["m-cache"], err)
-	}
-	if got := readyHits.Load() - hitsBefore; got != 1 {
-		t.Errorf("readiness probe hits=%d want 1 (cached)", got)
-	}
-	readyCode.Store(http.StatusServiceUnavailable)
-	if err := p.stop("", mCache, &deployment{ID: "ep-cache"}); err != nil {
-		t.Fatalf("stop: %v", err)
-	}
-	if deps, err := p.status("", []*Model{mCache}); err != nil || deps["m-cache"].Status != "initializing" {
-		t.Fatalf("status after stop dropped readiness cache=(%+v,%v) want initializing", deps["m-cache"], err)
-	}
+	t.Run("readiness cache reuses positive probe and stop invalidates it", func(t *testing.T) {
+		p.ready.reset()
+		readyCode.Store(http.StatusOK)
+		mu.Lock()
+		endpoints["ep-cache"] = map[string]any{
+			"metadata": map[string]any{"id": "ep-cache", "name": "m-cache"},
+			"status":   map[string]any{"state": "RUNNING", "publicEndpoints": []string{readyServer.URL}},
+		}
+		mu.Unlock()
+		hitsBefore := readyHits.Load()
+		cachedModel := &Model{ID: "m-cache", DeployID: "ep-cache", EndpointKey: "ep-key-1"}
+		if deps, err := p.status("", []*Model{cachedModel}); err != nil || deps["m-cache"].Status != "running" {
+			t.Fatalf("first ready status=(%+v,%v) want running", deps["m-cache"], err)
+		}
+		if deps, err := p.status("", []*Model{cachedModel}); err != nil || deps["m-cache"].Status != "running" {
+			t.Fatalf("cached ready status=(%+v,%v) want running", deps["m-cache"], err)
+		}
+		if got := readyHits.Load() - hitsBefore; got != 1 {
+			t.Errorf("readiness probe hits=%d want 1 (cached)", got)
+		}
+		readyCode.Store(http.StatusServiceUnavailable)
+		if err := p.stop("", cachedModel, &deployment{ID: "ep-cache"}); err != nil {
+			t.Fatalf("stop: %v", err)
+		}
+		if deps, err := p.status("", []*Model{cachedModel}); err != nil || deps["m-cache"].Status != "initializing" {
+			t.Fatalf("status after stop dropped readiness cache=(%+v,%v) want initializing", deps["m-cache"], err)
+		}
+	})
 }
 
 func TestNebiusStartStopRemove(t *testing.T) {
-	key := testNebiusRSAKey(t)
-	cred := testNebiusCredJSON(t, key, false, "publickey-1", "serviceaccount-1", "serviceaccount-1")
-	setNebiusTestState(t, cred, "project-e00act")
-
 	var (
 		mu       sync.Mutex
 		recorded []string
 		bodies   []map[string]string
 	)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/token" {
-			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "tok-act", "expires_in": 3600})
-			return
-		}
+	p, _ := newTestNebiusProvider(t, "project-e00act", func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		recorded = append(recorded, r.Method+" "+r.URL.Path)
 		if r.Method == "POST" {
@@ -928,9 +912,9 @@ func TestNebiusStartStopRemove(t *testing.T) {
 
 		switch {
 		case r.Method == "POST" && (r.URL.Path == "/ai/v1/endpoints/start" || r.URL.Path == "/ai/v1/endpoints/stop"):
-			_ = json.NewEncoder(w).Encode(map[string]any{"id": "op-ok", "resourceId": "aiendpoint-1"})
+			_ = json.NewEncoder(w).Encode(map[string]any{"resourceId": "aiendpoint-1"})
 		case r.Method == "DELETE" && r.URL.Path == "/ai/v1/endpoints/aiendpoint-1":
-			_ = json.NewEncoder(w).Encode(map[string]any{"id": "op-del", "resourceId": "aiendpoint-1"})
+			_ = json.NewEncoder(w).Encode(map[string]any{"resourceId": "aiendpoint-1"})
 		case r.Method == "DELETE" && r.URL.Path == "/ai/v1/endpoints/aiendpoint-gone":
 			w.WriteHeader(http.StatusNotFound)
 			_, _ = w.Write([]byte(`{"code":5,"message":"not found"}`))
@@ -938,12 +922,9 @@ func TestNebiusStartStopRemove(t *testing.T) {
 			w.WriteHeader(http.StatusInternalServerError)
 			_, _ = w.Write([]byte("unexpected"))
 		}
-	}))
-	defer srv.Close()
+	})
 
-	p := &nebiusProvider{baseURL: srv.URL, tokenURL: srv.URL + "/token", do: testHTTPDo}
 	m := &Model{ID: "m1"}
-
 	if err := p.start("", m, &deployment{ID: "aiendpoint-1"}); err != nil {
 		t.Fatalf("start: %v", err)
 	}
@@ -962,15 +943,15 @@ func TestNebiusStartStopRemove(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	wantReqs := []string{
+	wantRequests := []string{
 		"POST /ai/v1/endpoints/start",
 		"POST /ai/v1/endpoints/stop",
 		"DELETE /ai/v1/endpoints/aiendpoint-1",
 		"DELETE /ai/v1/endpoints/aiendpoint-gone",
 		"DELETE /ai/v1/endpoints/aiendpoint-boom",
 	}
-	if strings.Join(recorded, ",") != strings.Join(wantReqs, ",") {
-		t.Errorf("requests=%v want %v", recorded, wantReqs)
+	if strings.Join(recorded, ",") != strings.Join(wantRequests, ",") {
+		t.Errorf("requests=%v want %v", recorded, wantRequests)
 	}
 	if len(bodies) != 2 || bodies[0]["id"] != "aiendpoint-1" || bodies[1]["id"] != "aiendpoint-1" {
 		t.Errorf("start/stop bodies=%v", bodies)
@@ -978,20 +959,14 @@ func TestNebiusStartStopRemove(t *testing.T) {
 }
 
 func TestNebiusGPUsCatalogAndCache(t *testing.T) {
-	key := testNebiusRSAKey(t)
-	cred := testNebiusCredJSON(t, key, false, "publickey-1", "serviceaccount-1", "serviceaccount-1")
-	setNebiusTestState(t, cred, "project-e00cat")
-
 	var (
-		projHits   atomic.Int32
-		adviceHits atomic.Int32
+		projectHits atomic.Int32
+		adviceHits  atomic.Int32
 	)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	p, _ := newTestNebiusProvider(t, "project-e00cat", func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/token":
-			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "tok-cat", "expires_in": 3600})
 		case "/iam/v2/projects/project-e00cat":
-			projHits.Add(1)
+			projectHits.Add(1)
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"metadata": map[string]any{"id": "project-e00cat", "parentId": "tenant-e00cat"},
 				"spec":     map[string]any{"region": "us-north1"},
@@ -1006,7 +981,6 @@ func TestNebiusGPUsCatalogAndCache(t *testing.T) {
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"nextPageToken": "page-2",
 					"items": []map[string]any{
-						// B300 fabric A unavailable, fabric B available (string int64!).
 						{
 							"spec": map[string]any{
 								"region": "us-north1",
@@ -1035,7 +1009,6 @@ func TestNebiusGPUsCatalogAndCache(t *testing.T) {
 								"onDemand": map[string]any{"available": "2", "availabilityLevel": "AVAILABILITY_LEVEL_HIGH", "dataState": "DATA_STATE_FRESH"},
 							},
 						},
-						// Other region must be filtered out.
 						{
 							"spec": map[string]any{
 								"region": "eu-north1",
@@ -1050,7 +1023,6 @@ func TestNebiusGPUsCatalogAndCache(t *testing.T) {
 								"onDemand": map[string]any{"available": 5, "availabilityLevel": "AVAILABILITY_LEVEL_HIGH", "dataState": "DATA_STATE_FRESH"},
 							},
 						},
-						// CPU preset must be filtered out.
 						{
 							"spec": map[string]any{
 								"region": "us-north1",
@@ -1069,7 +1041,6 @@ func TestNebiusGPUsCatalogAndCache(t *testing.T) {
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"items": []map[string]any{
-					// Stale data must not be marked available.
 					{
 						"spec": map[string]any{
 							"region": "us-north1",
@@ -1083,7 +1054,6 @@ func TestNebiusGPUsCatalogAndCache(t *testing.T) {
 							"onDemand": map[string]any{"available": 1, "availabilityLevel": "AVAILABILITY_LEVEL_HIGH", "dataState": "DATA_STATE_STALE"},
 						},
 					},
-					// Two L40S presets with same gpuCount get disambiguated labels.
 					{
 						"spec": map[string]any{
 							"region": "us-north1",
@@ -1110,69 +1080,81 @@ func TestNebiusGPUsCatalogAndCache(t *testing.T) {
 							"onDemand": map[string]any{"available": 0, "availabilityLevel": "AVAILABILITY_LEVEL_LIMIT_REACHED", "dataState": "DATA_STATE_FRESH"},
 						},
 					},
+					{
+						"spec": map[string]any{
+							"region": "us-north1",
+							"computeInstance": map[string]any{
+								"platform":           "gpu-b400-unknown",
+								"gpuMemoryGigabytes": 320,
+								"preset":             map[string]any{"name": "1gpu-32vcpu-512gb", "resources": map[string]any{"gpuCount": 1}},
+							},
+						},
+						"status": map[string]any{
+							"onDemand": map[string]any{"available": "1", "availabilityLevel": "AVAILABILITY_LEVEL_HIGH", "dataState": "DATA_STATE_FRESH"},
+						},
+					},
 				},
 			})
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
-	}))
-	defer srv.Close()
+	})
 
-	p := &nebiusProvider{baseURL: srv.URL, tokenURL: srv.URL + "/token", do: testHTTPDo}
-
-	got, err := p.gpus("", nil, false)
-	if err != nil {
-		t.Fatalf("gpus: %v", err)
-	}
-	want := []gpuOption{
-		{Name: "1xgpu-l40s-a/1gpu-16vcpu-64gb", Label: "1x L40S (16vcpu-64gb)", MemoryGB: 48, USDPerHour: 1.35, Available: false},
-		{Name: "1xgpu-l40s-a/1gpu-8vcpu-32gb", Label: "1x L40S (8vcpu-32gb)", MemoryGB: 48, USDPerHour: 1.35, Available: true},
-		{Name: "1xgpu-b300-sxm/1gpu-24vcpu-346gb", Label: "1x B300", MemoryGB: 270, USDPerHour: 9.50, Available: true},
-		{Name: "8xgpu-rtx6000/8gpu-192vcpu-1744gb", Label: "8x RTX PRO 6000", MemoryGB: 768, USDPerHour: 14.40, Available: false},
-	}
-	if len(got) != len(want) {
-		t.Fatalf("gpus len=%d want %d:\ngot:  %+v\nwant: %+v", len(got), len(want), got, want)
-	}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Errorf("gpu[%d]=%+v want %+v", i, got[i], want[i])
+	t.Run("paginates, filters region and CPU, ranks unpriced platform last", func(t *testing.T) {
+		got, err := p.gpus("", nil, false)
+		if err != nil {
+			t.Fatalf("gpus: %v", err)
 		}
-	}
-	if projHits.Load() != 1 || adviceHits.Load() != 2 {
-		t.Errorf("initial hits: proj=%d want 1, advice=%d want 2 (2 pages)", projHits.Load(), adviceHits.Load())
-	}
+		want := []gpuOption{
+			{Name: "1xgpu-l40s-a/1gpu-16vcpu-64gb", Label: "1x L40S (16vcpu-64gb)", MemoryGB: 48, USDPerHour: 1.35, Available: false},
+			{Name: "1xgpu-l40s-a/1gpu-8vcpu-32gb", Label: "1x L40S (8vcpu-32gb)", MemoryGB: 48, USDPerHour: 1.35, Available: true},
+			{Name: "1xgpu-b300-sxm/1gpu-24vcpu-346gb", Label: "1x B300", MemoryGB: 270, USDPerHour: 9.50, Available: true},
+			{Name: "8xgpu-rtx6000/8gpu-192vcpu-1744gb", Label: "8x RTX PRO 6000", MemoryGB: 768, USDPerHour: 14.40, Available: false},
+			{Name: "1xgpu-b400-unknown/1gpu-32vcpu-512gb", Label: "1x b400-unknown", MemoryGB: 320, USDPerHour: 0, Available: true},
+		}
+		if len(got) != len(want) {
+			t.Fatalf("gpus len=%d want %d:\ngot:  %+v\nwant: %+v", len(got), len(want), got, want)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Errorf("gpu[%d]=%+v want %+v", i, got[i], want[i])
+			}
+		}
+		if projectHits.Load() != 1 || adviceHits.Load() != 2 {
+			t.Errorf("initial hits: project=%d want 1, advice=%d want 2 (2 pages)", projectHits.Load(), adviceHits.Load())
+		}
+	})
 
-	// Second call with fresh=false hits cache (0 extra calls).
-	if _, err := p.gpus("", nil, false); err != nil {
-		t.Fatal(err)
-	}
-	if projHits.Load() != 1 || adviceHits.Load() != 2 {
-		t.Errorf("cached call should make 0 HTTP calls: proj=%d advice=%d", projHits.Load(), adviceHits.Load())
-	}
+	t.Run("cached call makes zero HTTP calls", func(t *testing.T) {
+		if _, err := p.gpus("", nil, false); err != nil {
+			t.Fatal(err)
+		}
+		if projectHits.Load() != 1 || adviceHits.Load() != 2 {
+			t.Errorf("cached call should make 0 HTTP calls: project=%d advice=%d", projectHits.Load(), adviceHits.Load())
+		}
+	})
 
-	// Call with fresh=true bypasses catalog cache while reusing cached project info.
-	if _, err := p.gpus("", nil, true); err != nil {
-		t.Fatal(err)
-	}
-	if projHits.Load() != 1 || adviceHits.Load() != 4 {
-		t.Errorf("fresh call: proj=%d want 1, advice=%d want 4", projHits.Load(), adviceHits.Load())
-	}
+	t.Run("fresh call re-fetches advice while reusing cached project info", func(t *testing.T) {
+		if _, err := p.gpus("", nil, true); err != nil {
+			t.Fatal(err)
+		}
+		if projectHits.Load() != 1 || adviceHits.Load() != 4 {
+			t.Errorf("fresh call: project=%d want 1, advice=%d want 4", projectHits.Load(), adviceHits.Load())
+		}
+	})
 
-	// resetCache clears project info and catalog caches.
-	p.resetCache()
-	if _, err := p.gpus("", nil, false); err != nil {
-		t.Fatal(err)
-	}
-	if projHits.Load() != 2 || adviceHits.Load() != 6 {
-		t.Errorf("after resetCache: proj=%d want 2, advice=%d want 6", projHits.Load(), adviceHits.Load())
-	}
+	t.Run("resetCache clears project info and catalog caches", func(t *testing.T) {
+		p.resetCache()
+		if _, err := p.gpus("", nil, false); err != nil {
+			t.Fatal(err)
+		}
+		if projectHits.Load() != 2 || adviceHits.Load() != 6 {
+			t.Errorf("after resetCache: project=%d want 2, advice=%d want 6", projectHits.Load(), adviceHits.Load())
+		}
+	})
 }
 
 func TestNebiusErrors(t *testing.T) {
-	key := testNebiusRSAKey(t)
-	cred := testNebiusCredJSON(t, key, false, "publickey-1", "serviceaccount-1", "serviceaccount-1")
-	setNebiusTestState(t, cred, "project-e00err")
-
 	cases := []struct {
 		name       string
 		statusCode int
@@ -1202,24 +1184,21 @@ func TestNebiusErrors(t *testing.T) {
 				}]
 			}`,
 			wantPrefix: "nebius 429: ",
-			wantSubstr: []string{"QuotaFailure", "compute.instance.gpu.b300", "limit 0", "requested 1", "us-north1"},
+			wantSubstr: []string{"quota exceeded", "compute.instance.gpu.b300", "limit 0", "requested 1", "us-north1"},
 		},
 		{
-			name:       "capacity shortage surfaces NotEnoughResources",
+			name:       "status message surfaces cleanly",
 			statusCode: http.StatusTooManyRequests,
 			body: `{
 				"code": 8,
 				"message": "not enough resources",
 				"details": [{
 					"@type": "type.googleapis.com/nebius.common.v1.ServiceError",
-					"code": "NotEnoughResources",
-					"notEnoughResources": {
-						"violations": [{"resourceType": "gpu-b300-sxm", "message": "no GPUs free", "requested": "1"}]
-					}
+					"code": "NotEnoughResources"
 				}]
 			}`,
 			wantPrefix: "nebius 429: ",
-			wantSubstr: []string{"NotEnoughResources", "gpu-b300-sxm", "no GPUs free"},
+			wantSubstr: []string{"not enough resources"},
 		},
 		{
 			name:       "raw long body is trimmed and capped at 300 bytes",
@@ -1230,35 +1209,272 @@ func TestNebiusErrors(t *testing.T) {
 		},
 	}
 
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path == "/token" {
-					_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "tok-err", "expires_in": 3600})
-					return
-				}
-				w.WriteHeader(c.statusCode)
-				_, _ = w.Write([]byte(c.body))
-			}))
-			defer srv.Close()
-
-			p := &nebiusProvider{baseURL: srv.URL, tokenURL: srv.URL + "/token", do: testHTTPDo}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			p, _ := newTestNebiusProvider(t, "project-e00err", func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(testCase.statusCode)
+				_, _ = w.Write([]byte(testCase.body))
+			})
 			err := p.start("", &Model{ID: "m1"}, &deployment{ID: "ep-1"})
 			if err == nil {
 				t.Fatal("expected error, got nil")
 			}
 			msg := err.Error()
-			if !strings.HasPrefix(msg, c.wantPrefix) {
-				t.Errorf("err=%q want prefix %q", msg, c.wantPrefix)
+			if !strings.HasPrefix(msg, testCase.wantPrefix) {
+				t.Errorf("err=%q want prefix %q", msg, testCase.wantPrefix)
 			}
-			for _, sub := range c.wantSubstr {
-				if !strings.Contains(msg, sub) {
-					t.Errorf("err=%q missing %q", msg, sub)
+			for _, substring := range testCase.wantSubstr {
+				if !strings.Contains(msg, substring) {
+					t.Errorf("err=%q missing %q", msg, substring)
 				}
 			}
-			if c.wantMaxLen > 0 && len(msg) != c.wantMaxLen {
-				t.Errorf("err len=%d want %d (%q)", len(msg), c.wantMaxLen, msg)
+			if testCase.wantMaxLen > 0 && len(msg) != testCase.wantMaxLen {
+				t.Errorf("err len=%d want %d (%q)", len(msg), testCase.wantMaxLen, msg)
 			}
 		})
 	}
+}
+
+func TestNebiusCorrectnessRegressions(t *testing.T) {
+	t.Run("N1 504 and failed create operation return unknown outcome without duplicate create", func(t *testing.T) {
+		isolateTestGlobals(t)
+
+		cases := []struct {
+			name       string
+			statusCode int
+			body       string
+			wantPrefix string
+		}{
+			{"504 gateway timeout", http.StatusGatewayTimeout, `{"code":4,"message":"deadline exceeded"}`, "nebius 504: "},
+			{"200 failed operation", http.StatusOK, `{"resourceId":"aiendpoint-1","status":{"code":4,"message":"deadline exceeded"}}`, "nebius 200: "},
+		}
+		for _, testCase := range cases {
+			t.Run(testCase.name, func(t *testing.T) {
+				var createHits atomic.Int32
+				p, _ := newTestNebiusProvider(t, "project-e00n1", func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case "/iam/v2/projects/project-e00n1":
+						_ = json.NewEncoder(w).Encode(map[string]any{"metadata": map[string]any{"parentId": "tenant-1"}, "spec": map[string]any{"region": "us-north1"}})
+					case "/capacity/v1/resource-advice":
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"items": []map[string]any{
+								{
+									"spec":   map[string]any{"region": "us-north1", "computeInstance": map[string]any{"platform": "gpu-b300-sxm", "gpuMemoryGigabytes": 270, "preset": map[string]any{"name": "1gpu-24vcpu-346gb", "resources": map[string]any{"gpuCount": 1}}}},
+									"status": map[string]any{"onDemand": map[string]any{"available": "1", "availabilityLevel": "AVAILABILITY_LEVEL_HIGH", "dataState": "DATA_STATE_FRESH"}},
+								},
+								{
+									"spec":   map[string]any{"region": "us-north1", "computeInstance": map[string]any{"platform": "gpu-rtx6000", "gpuMemoryGigabytes": 96, "preset": map[string]any{"name": "8gpu-192vcpu-1744gb", "resources": map[string]any{"gpuCount": 8}}}},
+									"status": map[string]any{"onDemand": map[string]any{"available": "1", "availabilityLevel": "AVAILABILITY_LEVEL_HIGH", "dataState": "DATA_STATE_FRESH"}},
+								},
+							},
+						})
+					case "/ai/v1/endpoints":
+						createHits.Add(1)
+						w.WriteHeader(testCase.statusCode)
+						_, _ = w.Write([]byte(testCase.body))
+					default:
+						w.WriteHeader(http.StatusNotFound)
+					}
+				})
+				registerProvider(p)
+				s := newTestStore(t)
+				modelStore = s
+				m := &Model{
+					ID: "m1", Provider: providerNebius, HFRepo: "O/M",
+					GPUs:    []string{"1xgpu-b300-sxm/1gpu-24vcpu-346gb", "8xgpu-rtx6000/8gpu-192vcpu-1744gb"},
+					Context: 32768, DiskGB: 100,
+				}
+				m.normalize()
+				if err := s.add(m); err != nil {
+					t.Fatal(err)
+				}
+
+				_, err := ensureRunning("", "m1")
+				if err == nil || !strings.HasPrefix(err.Error(), testCase.wantPrefix) {
+					t.Fatalf("ensureRunning err=%v want prefix %q", err, testCase.wantPrefix)
+				}
+				var httpErr *providerHTTPError
+				if errors.As(err, &httpErr) {
+					t.Errorf("unknown create outcome must not return providerHTTPError")
+				}
+				if createHits.Load() != 1 {
+					t.Fatalf("create hits=%d want 1", createHits.Load())
+				}
+				saved, _ := s.get("m1")
+				if saved.DeployName == "" || saved.EndpointKey == "" {
+					t.Fatalf("linkage dropped: %+v", saved)
+				}
+			})
+		}
+	})
+
+	t.Run("N2 start conflict, bad state, 429, and 5xx keep endpoint without marking GPU failed", func(t *testing.T) {
+		isolateTestGlobals(t)
+
+		cases := []struct {
+			name       string
+			statusCode int
+			body       string
+		}{
+			{"OperationConflict 409", http.StatusConflict, `{"code":10,"message":"operation conflict","details":[{"code":"OperationConflict","operationConflict":{}}]}`},
+			{"BadResourceState 400", http.StatusBadRequest, `{"code":9,"message":"endpoint is stopping","details":[{"code":"BadResourceState","badResourceState":{"message":"stopping"}}]}`},
+			{"OperationConflict 200 operation", http.StatusOK, `{"resourceId":"ep-1","status":{"code":10,"message":"operation conflict","details":[{"code":"OperationConflict","operationConflict":{}}]}}`},
+			{"429 rate limited", http.StatusTooManyRequests, `{"code":8,"message":"rate limited"}`},
+			{"503 server error", http.StatusServiceUnavailable, `{"code":14,"message":"unavailable"}`},
+		}
+		for _, testCase := range cases {
+			t.Run(testCase.name, func(t *testing.T) {
+				var deleted, created atomic.Int32
+				p, _ := newTestNebiusProvider(t, "project-e00n2", func(w http.ResponseWriter, r *http.Request) {
+					switch {
+					case r.URL.Path == "/iam/v2/projects/project-e00n2":
+						_ = json.NewEncoder(w).Encode(map[string]any{"metadata": map[string]any{"parentId": "tenant-1"}, "spec": map[string]any{"region": "us-north1"}})
+					case r.URL.Path == "/capacity/v1/resource-advice":
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"items": []map[string]any{
+								{
+									"spec":   map[string]any{"region": "us-north1", "computeInstance": map[string]any{"platform": "gpu-b300-sxm", "gpuMemoryGigabytes": 270, "preset": map[string]any{"name": "1gpu-24vcpu-346gb", "resources": map[string]any{"gpuCount": 1}}}},
+									"status": map[string]any{"onDemand": map[string]any{"available": "1", "availabilityLevel": "AVAILABILITY_LEVEL_HIGH", "dataState": "DATA_STATE_FRESH"}},
+								},
+								{
+									"spec":   map[string]any{"region": "us-north1", "computeInstance": map[string]any{"platform": "gpu-rtx6000", "gpuMemoryGigabytes": 96, "preset": map[string]any{"name": "8gpu-192vcpu-1744gb", "resources": map[string]any{"gpuCount": 8}}}},
+									"status": map[string]any{"onDemand": map[string]any{"available": "1", "availabilityLevel": "AVAILABILITY_LEVEL_HIGH", "dataState": "DATA_STATE_FRESH"}},
+								},
+							},
+						})
+					case r.Method == "GET" && r.URL.Path == "/ai/v1/endpoints/ep-1":
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"metadata": map[string]any{"id": "ep-1", "name": "m1-a"},
+							"spec":     map[string]any{"platform": "gpu-b300-sxm", "preset": "1gpu-24vcpu-346gb"},
+							"status":   map[string]any{"state": "STOPPED"},
+						})
+					case r.Method == "POST" && r.URL.Path == "/ai/v1/endpoints/start":
+						w.WriteHeader(testCase.statusCode)
+						_, _ = w.Write([]byte(testCase.body))
+					case r.Method == "DELETE":
+						deleted.Add(1)
+						_ = json.NewEncoder(w).Encode(map[string]any{"resourceId": "ep-1"})
+					case r.Method == "POST" && r.URL.Path == "/ai/v1/endpoints":
+						created.Add(1)
+						_ = json.NewEncoder(w).Encode(map[string]any{"resourceId": "ep-2"})
+					default:
+						w.WriteHeader(http.StatusNotFound)
+					}
+				})
+				registerProvider(p)
+				s := newTestStore(t)
+				modelStore = s
+				m := &Model{
+					ID: "m1", Provider: providerNebius, HFRepo: "O/M",
+					GPUs:    []string{"1xgpu-b300-sxm/1gpu-24vcpu-346gb", "8xgpu-rtx6000/8gpu-192vcpu-1744gb"},
+					Context: 32768, DiskGB: 100, DeployID: "ep-1", DeployName: "m1-a", GPU: "1xgpu-b300-sxm/1gpu-24vcpu-346gb",
+				}
+				m.normalize()
+				if err := s.add(m); err != nil {
+					t.Fatal(err)
+				}
+
+				_, err := ensureRunning("", "m1")
+				wantPrefix := "nebius " + strconv.Itoa(testCase.statusCode) + ": "
+				if err == nil || !strings.HasPrefix(err.Error(), wantPrefix) {
+					t.Fatalf("ensureRunning err=%v want prefix %q", err, wantPrefix)
+				}
+				if deleted.Load() != 0 || created.Load() != 0 {
+					t.Errorf("deleted=%d created=%d want 0, 0", deleted.Load(), created.Load())
+				}
+				if s.recentlyFailed("m1", time.Now().Unix())["1xgpu-b300-sxm/1gpu-24vcpu-346gb"] {
+					t.Error("GPU should not be marked failed")
+				}
+			})
+		}
+	})
+
+	t.Run("N3 id-based operations work without nebius-project-id", func(t *testing.T) {
+		p, _ := newTestNebiusProvider(t, "", func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == "GET" && r.URL.Path == "/ai/v1/endpoints/ep-1":
+				_ = json.NewEncoder(w).Encode(map[string]any{"metadata": map[string]any{"id": "ep-1", "name": "m1-a"}, "status": map[string]any{"state": "STOPPED"}})
+			case r.Method == "POST" && (r.URL.Path == "/ai/v1/endpoints/start" || r.URL.Path == "/ai/v1/endpoints/stop"):
+				_ = json.NewEncoder(w).Encode(map[string]any{"resourceId": "ep-1"})
+			case r.Method == "DELETE" && r.URL.Path == "/ai/v1/endpoints/ep-1":
+				_ = json.NewEncoder(w).Encode(map[string]any{"resourceId": "ep-1"})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		})
+		modelByID := &Model{ID: "m1", DeployID: "ep-1", DeployName: "m1-a", DiskGB: 100}
+
+		if deps, err := p.status("", []*Model{modelByID}); err != nil || deps["m1"] == nil || deps["m1"].Status != "stopped" {
+			t.Errorf("status by id without project_id=(%v,%v)", deps, err)
+		}
+		if err := p.start("", modelByID, &deployment{ID: "ep-1"}); err != nil {
+			t.Errorf("start without project_id: %v", err)
+		}
+		if err := p.stop("", modelByID, &deployment{ID: "ep-1"}); err != nil {
+			t.Errorf("stop without project_id: %v", err)
+		}
+		if err := p.remove("", modelByID, "ep-1"); err != nil {
+			t.Errorf("remove without project_id: %v", err)
+		}
+		if _, err := p.status("", []*Model{{ID: "by-name", DeployName: "m1-a"}}); err == nil || err.Error() != "Nebius project id not configured" {
+			t.Errorf("status by name without project_id err=%v", err)
+		}
+	})
+
+	t.Run("K3 Nebius sends empty callback id on token exchange, control plane, and probes", func(t *testing.T) {
+		readyServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer readyServer.Close()
+
+		p, _ := newTestNebiusProvider(t, "project-e00cb", func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == "GET" && r.URL.Path == "/ai/v1/endpoints/ep-1":
+				_ = json.NewEncoder(w).Encode(map[string]any{"metadata": map[string]any{"id": "ep-1", "name": "m1-a"}, "status": map[string]any{"state": "RUNNING", "publicEndpoints": []string{readyServer.URL}}})
+			case r.Method == "POST" && r.URL.Path == "/ai/v1/endpoints":
+				_ = json.NewEncoder(w).Encode(map[string]any{"resourceId": "ep-2"})
+			case r.Method == "POST" && (r.URL.Path == "/ai/v1/endpoints/start" || r.URL.Path == "/ai/v1/endpoints/stop"):
+				_ = json.NewEncoder(w).Encode(map[string]any{"resourceId": "ep-1"})
+			case r.Method == "DELETE" && r.URL.Path == "/ai/v1/endpoints/ep-1":
+				_ = json.NewEncoder(w).Encode(map[string]any{"resourceId": "ep-1"})
+			case r.URL.Path == "/iam/v2/projects/project-e00cb":
+				_ = json.NewEncoder(w).Encode(map[string]any{"metadata": map[string]any{"parentId": "tenant-1"}, "spec": map[string]any{"region": "us-north1"}})
+			case r.URL.Path == "/capacity/v1/resource-advice":
+				_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		})
+
+		var (
+			mu          sync.Mutex
+			callbackIDs []string
+		)
+		p.do = func(ctx context.Context, callbackID, method, rawURL string, headers map[string][]string, body []byte) (*pluginapi.HTTPResponse, error) {
+			mu.Lock()
+			callbackIDs = append(callbackIDs, callbackID)
+			mu.Unlock()
+			if strings.HasPrefix(rawURL, readyServer.URL) {
+				return testClientHTTPDo(readyServer.Client(), ctx, method, rawURL, headers, body)
+			}
+			return testHTTPDo(ctx, callbackID, method, rawURL, headers, body)
+		}
+
+		m := &Model{ID: "m1", Provider: providerNebius, HFRepo: "O/M", DiskGB: 100, DeployID: "ep-1", DeployName: "m1-a", EndpointKey: "ep-secret-cb"}
+		_, _ = p.status("cb-inbound-1", []*Model{m})
+		_, _ = p.create("cb-inbound-1", m, "1xgpu-b300-sxm/1gpu-24vcpu-346gb")
+		_ = p.start("cb-inbound-1", m, &deployment{ID: "ep-1"})
+		_ = p.stop("cb-inbound-1", m, &deployment{ID: "ep-1"})
+		_ = p.remove("cb-inbound-1", m, "ep-1")
+		_, _ = p.gpus("cb-inbound-1", nil, true)
+
+		if len(callbackIDs) == 0 {
+			t.Fatal("expected HTTP calls")
+		}
+		for i, id := range callbackIDs {
+			if id != "" {
+				t.Errorf("call %d leaked inbound callbackID %q", i, id)
+			}
+		}
+	})
 }

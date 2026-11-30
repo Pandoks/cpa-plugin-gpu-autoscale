@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
@@ -225,6 +226,9 @@ func listModelsResponse(cb string) pluginapi.ManagementResponse {
 		} else if statusFailed[m.Provider] {
 			v.Status = "unknown"
 		} else if dep != nil {
+			if dep.Status == "running" {
+				modelStore.markLastRunning(m.ID, time.Now().Unix())
+			}
 			v.Status = dashboardStatus(dep)
 			v.DeployID = dep.ID
 			if dep.Endpoint != "" {
@@ -287,10 +291,11 @@ func addModelResponse(body []byte) pluginapi.ManagementResponse {
 	if modelStore.has(m.ID) {
 		return jsonResponse(http.StatusConflict, map[string]string{"error": "model " + m.ID + " already exists"})
 	}
+	public := m.public()
 	if err := modelStore.add(&m); err != nil {
 		return jsonResponse(http.StatusInternalServerError, map[string]string{"error": "could not persist model: " + err.Error()})
 	}
-	return jsonResponse(http.StatusOK, map[string]any{"ok": true, "model": m.public()})
+	return jsonResponse(http.StatusOK, map[string]any{"ok": true, "model": public})
 }
 
 func updateModelResponse(cb string, body []byte) pluginapi.ManagementResponse {
@@ -319,18 +324,21 @@ func updateModelResponse(cb string, body []byte) pluginapi.ManagementResponse {
 		}
 		m.DeployID, m.DeployName, m.GPU, m.Endpoint, m.EndpointKey = "", "", "", "", ""
 		modelStore.clearRunning(m.ID)
+		modelStore.clearCreateUncertain(m.ID)
 	}
 
-	changed := m.settingsChanged(old) // before update: the store owns &m afterwards and ensureRunning may write it
+	id := m.ID
+	changed := m.settingsChanged(old)
+	public := m.public()
 	if err := modelStore.update(&m); err != nil {
 		return jsonResponse(http.StatusInternalServerError, map[string]string{"error": "could not persist model: " + err.Error()})
 	}
 
 	if changed {
-		modelStore.clearFailedGPUs(m.ID)
+		modelStore.clearFailedGPUs(id)
 	}
-	modelStore.setProvisionError(m.ID, "")
-	return jsonResponse(http.StatusOK, map[string]any{"ok": true, "model": m.public(), "redeployed": redeploy})
+	modelStore.setProvisionError(id, "")
+	return jsonResponse(http.StatusOK, map[string]any{"ok": true, "model": public, "redeployed": redeploy})
 }
 
 func removeModelResponse(cb, id string) pluginapi.ManagementResponse {

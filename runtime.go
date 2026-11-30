@@ -18,9 +18,10 @@ const (
 	defaultVLLMImage   = "vllm/vllm-openai:v0.34.0"
 	defaultSGLangImage = "lmsysorg/sglang:v0.5.23-cu130"
 
-	runtimePort       = 8000
-	readinessTimeout  = 5 * time.Second
-	readinessCacheTTL = 15 * time.Second
+	runtimePort           = 8000
+	readinessTimeout      = 5 * time.Second
+	readinessCacheTTL     = 15 * time.Second
+	readinessFailCacheTTL = 5 * time.Second
 )
 
 type runtimeSpec struct {
@@ -30,7 +31,7 @@ type runtimeSpec struct {
 	Env        map[string]string
 }
 
-func buildRuntime(m *Model, gpuCount int, cacheDir string) runtimeSpec {
+func buildRuntime(m *Model, gpuCount int, cacheDir, apiKey string) runtimeSpec {
 	runtime := m.Runtime
 	if runtime == "" {
 		runtime = runtimeVLLM
@@ -109,8 +110,8 @@ func buildRuntime(m *Model, gpuCount int, cacheDir string) runtimeSpec {
 		"--port", strconv.Itoa(runtimePort),
 		"--served-model-name", m.ID,
 	)
-	if m.EndpointKey != "" {
-		args = append(args, "--api-key", m.EndpointKey)
+	if apiKey != "" {
+		args = append(args, "--api-key", apiKey)
 	}
 	spec.Args = append(args, m.ExtraArgs...)
 	return spec
@@ -135,55 +136,74 @@ func selfHostedUpstream(m *Model, anthropic bool) (url string, headers map[strin
 }
 
 // Bound readiness probes because host.http.do has no timeout and vLLM accepts TCP before loading.
-func probeReady(do httpDoFunc, callbackID, endpoint, endpointKey string, timeout time.Duration) bool {
+func probeReady(do httpDoFunc, endpoint, endpointKey string, timeout time.Duration) bool {
 	base := strings.TrimRight(endpoint, "/")
 	if base == "" {
 		return false
 	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
+
 	headers := map[string][]string{}
 	if endpointKey != "" {
 		headers["Authorization"] = []string{"Bearer " + endpointKey}
 	}
-	resp, err := do(ctx, callbackID, "GET", base+"/v1/models", headers, nil)
+	// Empty callback id keeps self-hosted probe traffic out of CPA request logs.
+	resp, err := do(ctx, "", "GET", base+"/v1/models", headers, nil)
 	return err == nil && resp != nil && resp.StatusCode == http.StatusOK
+}
+
+type readinessEntry struct {
+	ready bool
+	at    time.Time
 }
 
 type readinessCache struct {
 	mu      sync.Mutex
-	readyAt map[string]time.Time
+	entries map[string]readinessEntry
 }
 
-func (c *readinessCache) check(do httpDoFunc, callbackID, deployID, endpoint, endpointKey string) bool {
+func (c *readinessCache) isReady(deployID string) bool {
 	c.mu.Lock()
-	if at, ok := c.readyAt[deployID]; ok && time.Since(at) < readinessCacheTTL {
-		c.mu.Unlock()
-		return true
+	entry, ok := c.entries[deployID]
+	c.mu.Unlock()
+	return ok && entry.ready && time.Since(entry.at) < readinessCacheTTL
+}
+
+func (c *readinessCache) check(do httpDoFunc, deployID, endpoint, endpointKey string) bool {
+	c.mu.Lock()
+	if entry, ok := c.entries[deployID]; ok {
+		ttl := readinessFailCacheTTL
+		if entry.ready {
+			ttl = readinessCacheTTL
+		}
+		if time.Since(entry.at) < ttl {
+			c.mu.Unlock()
+			return entry.ready
+		}
 	}
 	c.mu.Unlock()
 
-	if !probeReady(do, callbackID, endpoint, endpointKey, readinessTimeout) {
-		return false
-	}
+	ready := probeReady(do, endpoint, endpointKey, readinessTimeout)
 
 	c.mu.Lock()
-	if c.readyAt == nil {
-		c.readyAt = map[string]time.Time{}
+	if c.entries == nil {
+		c.entries = map[string]readinessEntry{}
 	}
-	c.readyAt[deployID] = time.Now()
+	c.entries[deployID] = readinessEntry{ready: ready, at: time.Now()}
 	c.mu.Unlock()
-	return true
+	return ready
 }
 
 func (c *readinessCache) drop(deployID string) {
 	c.mu.Lock()
-	delete(c.readyAt, deployID)
+	delete(c.entries, deployID)
 	c.mu.Unlock()
 }
 
 func (c *readinessCache) reset() {
 	c.mu.Lock()
-	clear(c.readyAt)
+	clear(c.entries)
 	c.mu.Unlock()
 }

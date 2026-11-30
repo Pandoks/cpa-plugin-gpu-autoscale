@@ -1,8 +1,8 @@
 package main
 
 import (
-	"context"
-	"encoding/json"
+	"cmp"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -28,8 +28,39 @@ const (
 var runPodCatalogCounts = []int{1, 2, 4, 8}
 
 type runPodCatalogEntry struct {
-	gpus      []rpCatalogGPU
+	gpus      []runPodCatalogGPU
 	fetchedAt time.Time
+}
+
+type runPodPod struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Status string `json:"status"`
+	GPU    *struct {
+		ID    string `json:"id"`
+		Count int    `json:"count"`
+	} `json:"gpu"`
+	CreatedAt string `json:"createdAt"`
+	StartedAt string `json:"startedAt"`
+}
+
+type runPodCatalogGPU struct {
+	ID           string `json:"id"`
+	Name         string `json:"name"`
+	Manufacturer string `json:"manufacturer"`
+	Memory       int    `json:"memory"`
+	Secure       bool   `json:"secure"`
+	Price        struct {
+		Secure float64 `json:"secure"`
+	} `json:"price"`
+	MaxCount struct {
+		Secure int `json:"secure"`
+	} `json:"maxCount"`
+	Availability string `json:"availability"`
+	DataCenters  []struct {
+		ID           string `json:"id"`
+		Availability string `json:"availability"`
+	} `json:"dataCenters"`
 }
 
 type runPodProvider struct {
@@ -69,145 +100,41 @@ func (p *runPodProvider) resetCache() {
 	p.ready.reset()
 }
 
-type rpCreatePodRequest struct {
-	Name          string            `json:"name"`
-	Image         string            `json:"image"`
-	Entrypoint    []string          `json:"entrypoint,omitempty"`
-	Cmd           []string          `json:"cmd,omitempty"`
-	Disk          int               `json:"disk"`
-	Ports         []string          `json:"ports"`
-	Env           map[string]string `json:"env,omitempty"`
-	Cloud         string            `json:"cloud"`
-	DataCenterIDs []string          `json:"dataCenterIds,omitempty"`
-	GPU           rpCreateGPUConfig `json:"gpu"`
-	Mounts        *rpMounts         `json:"mounts,omitempty"`
-}
-
-type rpCreateGPUConfig struct {
-	ID             string `json:"id"`
-	Count          int    `json:"count"`
-	MinCudaVersion string `json:"minCudaVersion,omitempty"`
-}
-
-type rpMounts struct {
-	Persistent *rpPersistentMount `json:"persistent,omitempty"`
-	Network    []rpNetworkMount   `json:"network,omitempty"`
-}
-
-type rpPersistentMount struct {
-	Size int    `json:"size"`
-	Path string `json:"path"`
-}
-
-type rpNetworkMount struct {
-	VolumeID string `json:"volumeId"`
-	Path     string `json:"path"`
-}
-
-type rpPod struct {
-	ID        string    `json:"id"`
-	Name      string    `json:"name"`
-	Status    string    `json:"status"`
-	GPU       *rpPodGPU `json:"gpu"`
-	CreatedAt string    `json:"createdAt"`
-	StartedAt string    `json:"startedAt"`
-}
-
-type rpPodGPU struct {
-	ID    string `json:"id"`
-	Count int    `json:"count"`
-}
-
-type rpListPodsResponse struct {
-	Pods       []rpPod      `json:"pods"`
-	Pagination rpPagination `json:"pagination"`
-}
-
-type rpPagination struct {
-	NextCursor  string `json:"nextCursor"`
-	HasNextPage bool   `json:"hasNextPage"`
-}
-
-type rpCatalogGPU struct {
-	ID           string                     `json:"id"`
-	Name         string                     `json:"name"`
-	Manufacturer string                     `json:"manufacturer"`
-	Memory       int                        `json:"memory"`
-	Secure       bool                       `json:"secure"`
-	Price        rpGPUPrice                 `json:"price"`
-	MaxCount     rpGPUMaxCount              `json:"maxCount"`
-	Availability string                     `json:"availability"`
-	DataCenters  []rpDataCenterAvailability `json:"dataCenters"`
-}
-
-type rpGPUPrice struct {
-	Secure float64 `json:"secure"`
-}
-
-type rpGPUMaxCount struct {
-	Secure int `json:"secure"`
-}
-
-type rpDataCenterAvailability struct {
-	ID           string `json:"id"`
-	Availability string `json:"availability"`
-}
-
-type rpListGPUsResponse struct {
-	GPUs []rpCatalogGPU `json:"gpus"`
-}
-
-type rpNetworkVolume struct {
-	ID         string `json:"id"`
-	DataCenter string `json:"dataCenter"`
-}
-
-func (p *runPodProvider) authHeaders(jsonBody bool) (map[string][]string, error) {
-	key := providerCredential(providerRunPod)
-	if key == "" {
-		return nil, missingCredentialError(p)
+// Empty callback id keeps endpoint keys in pod commands out of CPA request logs.
+func (p *runPodProvider) doJSON(method, endpointPath string, reqBody, out any) error {
+	headers, err := bearerAuthHeader(p)
+	if err != nil {
+		return err
 	}
-	headers := map[string][]string{
-		"Authorization": {"Bearer " + key},
-	}
-	if jsonBody {
-		headers["Content-Type"] = []string{"application/json"}
-	}
-	return headers, nil
+	return doJSON(p.do, providerRunPod, "", method, p.baseURL+endpointPath, headers, reqBody, out)
 }
 
-func (p *runPodProvider) podEndpoint(podID string) string {
-	if podID == "" {
-		return ""
+func (p *runPodProvider) deploymentFromPod(m *Model, pod *runPodPod, probe bool) *deployment {
+	if pod.Status != "RUNNING" && pod.ID != "" {
+		p.ready.drop(pod.ID)
 	}
-	return fmt.Sprintf(p.proxyPattern, podID, runtimePort)
-}
-
-func (p *runPodProvider) deploymentFromPod(callbackID string, m *Model, pod *rpPod, probe bool) *deployment {
-	if pod == nil || pod.Status == "TERMINATED" {
-		if pod != nil && pod.ID != "" {
-			p.ready.drop(pod.ID)
-		}
+	if pod.Status == "TERMINATED" {
 		return nil
 	}
 
-	endpoint := p.podEndpoint(pod.ID)
+	endpoint := ""
+	if pod.ID != "" {
+		endpoint = fmt.Sprintf(p.proxyPattern, pod.ID, runtimePort)
+	}
+
 	var status, failReason string
 	switch pod.Status {
 	case "PROVISIONING", "STARTING":
-		p.ready.drop(pod.ID)
 		status = "deploying"
 	case "RUNNING":
-		if probe && p.ready.check(p.do, callbackID, pod.ID, endpoint, m.EndpointKey) {
+		if probe && p.ready.check(p.do, pod.ID, endpoint, m.EndpointKey) {
 			status = "running"
 		} else {
 			status = "initializing"
 		}
 	case "EXITED":
-		p.ready.drop(pod.ID)
 		status = "stopped"
 	case "ERROR":
-		p.ready.drop(pod.ID)
 		status = "failed"
 		failReason = "pod error"
 	default:
@@ -215,10 +142,10 @@ func (p *runPodProvider) deploymentFromPod(callbackID string, m *Model, pod *rpP
 	}
 
 	var updatedAt int64
-	if t, err := time.Parse(time.RFC3339, pod.StartedAt); err == nil {
-		updatedAt = t.Unix()
-	} else if t, err := time.Parse(time.RFC3339, pod.CreatedAt); err == nil {
-		updatedAt = t.Unix()
+	if parsed, err := time.Parse(time.RFC3339, pod.StartedAt); err == nil {
+		updatedAt = parsed.Unix()
+	} else if parsed, err := time.Parse(time.RFC3339, pod.CreatedAt); err == nil {
+		updatedAt = parsed.Unix()
 	}
 
 	gpu := ""
@@ -237,42 +164,35 @@ func (p *runPodProvider) deploymentFromPod(callbackID string, m *Model, pod *rpP
 	}
 }
 
-func (p *runPodProvider) getPod(callbackID string, headers map[string][]string, podID string) (*rpPod, error) {
-	resp, err := p.do(context.Background(), callbackID, "GET", p.baseURL+"/pods/"+url.PathEscape(podID), headers, nil)
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode == http.StatusNotFound {
+func (p *runPodProvider) getPod(podID string) (*runPodPod, error) {
+	var pod runPodPod
+	err := p.doJSON("GET", "/pods/"+url.PathEscape(podID), nil, &pod)
+	if isHTTPStatus(err, http.StatusNotFound) {
 		return nil, nil
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, providerError(providerRunPod, resp.StatusCode, resp.Body)
-	}
-	var pod rpPod
-	if err := json.Unmarshal(resp.Body, &pod); err != nil {
-		return nil, fmt.Errorf("decode runpod pod: %w", err)
+	if err != nil {
+		return nil, err
 	}
 	return &pod, nil
 }
 
-func (p *runPodProvider) listPods(callbackID string, headers map[string][]string) ([]rpPod, error) {
-	var all []rpPod
+func (p *runPodProvider) listPods() ([]runPodPod, error) {
+	var all []runPodPod
 	cursor := ""
 	for {
-		endpoint := p.baseURL + "/pods"
+		endpointPath := "/pods"
 		if cursor != "" {
-			endpoint += "?cursor=" + url.QueryEscape(cursor)
+			endpointPath += "?cursor=" + url.QueryEscape(cursor)
 		}
-		resp, err := p.do(context.Background(), callbackID, "GET", endpoint, headers, nil)
-		if err != nil {
+		var page struct {
+			Pods       []runPodPod `json:"pods"`
+			Pagination struct {
+				NextCursor  string `json:"nextCursor"`
+				HasNextPage bool   `json:"hasNextPage"`
+			} `json:"pagination"`
+		}
+		if err := p.doJSON("GET", endpointPath, nil, &page); err != nil {
 			return nil, err
-		}
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return nil, providerError(providerRunPod, resp.StatusCode, resp.Body)
-		}
-		var page rpListPodsResponse
-		if err := json.Unmarshal(resp.Body, &page); err != nil {
-			return nil, fmt.Errorf("decode runpod pod list: %w", err)
 		}
 		all = append(all, page.Pods...)
 		if !page.Pagination.HasNextPage || page.Pagination.NextCursor == "" || page.Pagination.NextCursor == cursor {
@@ -283,10 +203,9 @@ func (p *runPodProvider) listPods(callbackID string, headers map[string][]string
 	return all, nil
 }
 
-func (p *runPodProvider) status(callbackID string, models []*Model) (map[string]*deployment, error) {
-	headers, err := p.authHeaders(false)
-	if err != nil {
-		return nil, err
+func (p *runPodProvider) status(_ string, models []*Model) (map[string]*deployment, error) {
+	if providerCredential(providerRunPod) == "" {
+		return nil, missingCredentialError(p)
 	}
 
 	out := make(map[string]*deployment, len(models))
@@ -294,7 +213,18 @@ func (p *runPodProvider) status(callbackID string, models []*Model) (map[string]
 
 	for _, m := range models {
 		if m.DeployID != "" {
-			pod, err := p.getPod(callbackID, headers, m.DeployID)
+			if p.ready.isReady(m.DeployID) {
+				out[m.ID] = &deployment{
+					ID:       m.DeployID,
+					Name:     m.DeployName,
+					Status:   "running",
+					Endpoint: cmp.Or(m.Endpoint, fmt.Sprintf(p.proxyPattern, m.DeployID, runtimePort)),
+					GPU:      m.GPU,
+				}
+				continue
+			}
+
+			pod, err := p.getPod(m.DeployID)
 			if err != nil {
 				return nil, err
 			}
@@ -302,7 +232,7 @@ func (p *runPodProvider) status(callbackID string, models []*Model) (map[string]
 				p.ready.drop(m.DeployID)
 				continue
 			}
-			if dep := p.deploymentFromPod(callbackID, m, pod, true); dep != nil {
+			if dep := p.deploymentFromPod(m, pod, true); dep != nil {
 				out[m.ID] = dep
 			}
 		} else if m.DeployName != "" {
@@ -314,14 +244,14 @@ func (p *runPodProvider) status(callbackID string, models []*Model) (map[string]
 		return out, nil
 	}
 
-	pods, err := p.listPods(callbackID, headers)
+	pods, err := p.listPods()
 	if err != nil {
 		return nil, err
 	}
 	for _, m := range byName {
 		for i := range pods {
 			if pods[i].Name == m.DeployName && pods[i].Status != "TERMINATED" {
-				if dep := p.deploymentFromPod(callbackID, m, &pods[i], true); dep != nil {
+				if dep := p.deploymentFromPod(m, &pods[i], true); dep != nil {
 					out[m.ID] = dep
 				}
 				break
@@ -331,7 +261,7 @@ func (p *runPodProvider) status(callbackID string, models []*Model) (map[string]
 	return out, nil
 }
 
-func (p *runPodProvider) volumeDataCenter(callbackID string, headers map[string][]string, volumeID string) (string, error) {
+func (p *runPodProvider) volumeDataCenter(volumeID string) (string, error) {
 	p.cacheMu.Lock()
 	if dataCenter, ok := p.volumeDataCenterCache[volumeID]; ok {
 		p.cacheMu.Unlock()
@@ -339,16 +269,11 @@ func (p *runPodProvider) volumeDataCenter(callbackID string, headers map[string]
 	}
 	p.cacheMu.Unlock()
 
-	resp, err := p.do(context.Background(), callbackID, "GET", p.baseURL+"/network-volumes/"+url.PathEscape(volumeID), headers, nil)
-	if err != nil {
+	var volume struct {
+		DataCenter string `json:"dataCenter"`
+	}
+	if err := p.doJSON("GET", "/network-volumes/"+url.PathEscape(volumeID), nil, &volume); err != nil {
 		return "", err
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", providerError(providerRunPod, resp.StatusCode, resp.Body)
-	}
-	var volume rpNetworkVolume
-	if err := json.Unmarshal(resp.Body, &volume); err != nil {
-		return "", fmt.Errorf("decode runpod network volume: %w", err)
 	}
 	if volume.DataCenter == "" {
 		return "", fmt.Errorf("runpod network volume %q has no data center", volumeID)
@@ -363,86 +288,81 @@ func (p *runPodProvider) volumeDataCenter(callbackID string, headers map[string]
 	return volume.DataCenter, nil
 }
 
-func (p *runPodProvider) create(callbackID string, m *Model, gpu string) (*deployment, error) {
-	headers, err := p.authHeaders(true)
-	if err != nil {
-		return nil, err
+func (p *runPodProvider) create(_ string, m *Model, gpu string) (*deployment, error) {
+	if providerCredential(providerRunPod) == "" {
+		return nil, missingCredentialError(p)
 	}
 	gpuID, count, err := parseGPU(gpu)
 	if err != nil {
 		return nil, err
 	}
 
-	name := m.DeployName
-	if name == "" {
-		name = deploymentName(m.ID, time.Now())
-	}
-
 	var (
 		cacheDir      string
 		diskGB        int
-		mounts        *rpMounts
+		mounts        map[string]any
 		dataCenterIDs []string
 	)
 	if m.Volume != "" {
-		getHeaders := map[string][]string{"Authorization": headers["Authorization"]}
-		dataCenter, err := p.volumeDataCenter(callbackID, getHeaders, m.Volume)
+		dataCenter, err := p.volumeDataCenter(m.Volume)
 		if err != nil {
 			return nil, err
 		}
 		dataCenterIDs = []string{dataCenter}
 		diskGB = m.DiskGB
 		cacheDir = path.Join(runPodNetworkMount, ".cache")
-		mounts = &rpMounts{
-			Network: []rpNetworkMount{{VolumeID: m.Volume, Path: runPodNetworkMount}},
+		mounts = map[string]any{
+			"network": []map[string]any{{"volumeId": m.Volume, "path": runPodNetworkMount}},
 		}
 	} else {
 		// Weights live on the host-local persistent volume; container disk only holds the unpacked image.
 		diskGB = runPodContainerDiskGB
 		cacheDir = path.Join(runPodPersistentMount, ".cache")
-		mounts = &rpMounts{
-			Persistent: &rpPersistentMount{
-				Size: max(m.DiskGB, runPodMinPersistentGB),
-				Path: runPodPersistentMount,
+		mounts = map[string]any{
+			"persistent": map[string]any{
+				"size": max(m.DiskGB, runPodMinPersistentGB),
+				"path": runPodPersistentMount,
 			},
 		}
 	}
 
-	spec := buildRuntime(m, count, cacheDir)
-	reqBody := rpCreatePodRequest{
-		Name:          name,
-		Image:         spec.Image,
-		Entrypoint:    spec.Entrypoint,
-		Cmd:           spec.Args,
-		Disk:          diskGB,
-		Ports:         []string{strconv.Itoa(runtimePort) + "/http"},
-		Env:           spec.Env,
-		Cloud:         "SECURE",
-		DataCenterIDs: dataCenterIDs,
-		GPU: rpCreateGPUConfig{
-			ID:             gpuID,
-			Count:          count,
-			MinCudaVersion: runPodMinCudaVersion,
+	spec := buildRuntime(m, count, cacheDir, m.EndpointKey)
+	payload := map[string]any{
+		"name":   m.DeployName,
+		"image":  spec.Image,
+		"disk":   diskGB,
+		"ports":  []string{strconv.Itoa(runtimePort) + "/http"},
+		"cloud":  "SECURE",
+		"mounts": mounts,
+		"gpu": map[string]any{
+			"id":             gpuID,
+			"count":          count,
+			"minCudaVersion": runPodMinCudaVersion,
 		},
-		Mounts: mounts,
+	}
+	if len(spec.Entrypoint) > 0 {
+		payload["entrypoint"] = spec.Entrypoint
+	}
+	if len(spec.Args) > 0 {
+		payload["cmd"] = spec.Args
+	}
+	if len(spec.Env) > 0 {
+		payload["env"] = spec.Env
+	}
+	if len(dataCenterIDs) > 0 {
+		payload["dataCenterIds"] = dataCenterIDs
 	}
 
-	rawBody, err := json.Marshal(reqBody)
-	if err != nil {
-		return nil, fmt.Errorf("marshal runpod create pod: %w", err)
-	}
-	resp, err := p.do(context.Background(), callbackID, "POST", p.baseURL+"/pods", headers, rawBody)
-	if err != nil {
+	var pod runPodPod
+	if err := p.doJSON("POST", "/pods", payload, &pod); err != nil {
+		var httpErr *providerHTTPError
+		if errors.As(err, &httpErr) && (httpErr.status < 400 || httpErr.status >= 500) {
+			return nil, errors.New(err.Error())
+		}
 		return nil, err
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, providerError(providerRunPod, resp.StatusCode, resp.Body)
-	}
-	var pod rpPod
-	if err := json.Unmarshal(resp.Body, &pod); err != nil {
-		return nil, fmt.Errorf("decode runpod create response: %w", err)
-	}
-	dep := p.deploymentFromPod(callbackID, m, &pod, false)
+
+	dep := p.deploymentFromPod(m, &pod, false)
 	if dep == nil {
 		return nil, fmt.Errorf("runpod create returned terminated pod %q", pod.ID)
 	}
@@ -452,64 +372,58 @@ func (p *runPodProvider) create(callbackID string, m *Model, gpu string) (*deplo
 	return dep, nil
 }
 
-func (p *runPodProvider) podAction(callbackID, podID, action string) error {
-	headers, err := p.authHeaders(true)
-	if err != nil {
-		return err
+func (p *runPodProvider) podAction(podID, action string) error {
+	if providerCredential(providerRunPod) == "" {
+		return missingCredentialError(p)
 	}
 	p.ready.drop(podID)
 
-	body, _ := json.Marshal(struct {
-		Action string `json:"action"`
-	}{Action: action})
-	resp, err := p.do(context.Background(), callbackID, "POST", p.baseURL+"/pods/"+url.PathEscape(podID)+"/action", headers, body)
-	if err != nil {
+	err := p.doJSON("POST", "/pods/"+url.PathEscape(podID)+"/action", map[string]string{"action": action}, nil)
+	if err == nil || action != "start" {
 		return err
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		err := providerError(providerRunPod, resp.StatusCode, resp.Body)
-		if action == "start" && resp.StatusCode == http.StatusBadRequest {
-			// A 400 on start means another tenant took the stopped pod's host GPUs.
-			return fmt.Errorf("%w: %w", err, errReplace)
-		}
+
+	var httpErr *providerHTTPError
+	if !errors.As(err, &httpErr) {
+		return &startDispositionError{err: err, target: errKeepDeployment}
+	}
+	switch {
+	case httpErr.status == http.StatusBadRequest:
+		// A 400 on start means another tenant took the stopped pod's host GPUs.
+		return &startDispositionError{err: err, target: errReplace}
+	case httpErr.status == http.StatusConflict || httpErr.status == http.StatusTooManyRequests || httpErr.status >= http.StatusInternalServerError:
+		return &startDispositionError{err: err, target: errKeepDeployment}
+	default:
 		return err
 	}
-	return nil
 }
 
-func (p *runPodProvider) start(callbackID string, _ *Model, dep *deployment) error {
-	return p.podAction(callbackID, dep.ID, "start")
+func (p *runPodProvider) start(_ string, _ *Model, dep *deployment) error {
+	return p.podAction(dep.ID, "start")
 }
 
 func (p *runPodProvider) stop(callbackID string, m *Model, dep *deployment) error {
-	if m != nil && m.Volume != "" {
+	if m.Volume != "" {
 		// Weights live on the network volume, so terminating stops all billing and avoids host pinning.
 		return p.remove(callbackID, m, dep.ID)
 	}
-	return p.podAction(callbackID, dep.ID, "stop")
+	return p.podAction(dep.ID, "stop")
 }
 
-func (p *runPodProvider) remove(callbackID string, _ *Model, deployID string) error {
-	headers, err := p.authHeaders(false)
-	if err != nil {
-		return err
+func (p *runPodProvider) remove(_ string, _ *Model, deployID string) error {
+	if providerCredential(providerRunPod) == "" {
+		return missingCredentialError(p)
 	}
 	p.ready.drop(deployID)
 
-	resp, err := p.do(context.Background(), callbackID, "DELETE", p.baseURL+"/pods/"+url.PathEscape(deployID), headers, nil)
-	if err != nil {
-		return err
-	}
-	if resp.StatusCode == http.StatusNotFound {
+	err := p.doJSON("DELETE", "/pods/"+url.PathEscape(deployID), nil, nil)
+	if isHTTPStatus(err, http.StatusNotFound) {
 		return nil
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return providerError(providerRunPod, resp.StatusCode, resp.Body)
-	}
-	return nil
+	return err
 }
 
-func (p *runPodProvider) catalogForCount(callbackID string, headers map[string][]string, count int, fresh bool) ([]rpCatalogGPU, error) {
+func (p *runPodProvider) catalogForCount(count int, fresh bool) ([]runPodCatalogGPU, error) {
 	if !fresh {
 		p.cacheMu.Lock()
 		if entry, ok := p.catalogCache[count]; ok && time.Since(entry.fetchedAt) < gpuCacheTTL {
@@ -527,16 +441,11 @@ func (p *runPodProvider) catalogForCount(callbackID string, headers map[string][
 		"cloud":          {"SECURE"},
 		"minCudaVersion": {runPodMinCudaVersion},
 	}
-	resp, err := p.do(context.Background(), callbackID, "GET", p.baseURL+"/catalog/gpus?"+query.Encode(), headers, nil)
-	if err != nil {
+	var parsed struct {
+		GPUs []runPodCatalogGPU `json:"gpus"`
+	}
+	if err := p.doJSON("GET", "/catalog/gpus?"+query.Encode(), nil, &parsed); err != nil {
 		return nil, err
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, providerError(providerRunPod, resp.StatusCode, resp.Body)
-	}
-	var parsed rpListGPUsResponse
-	if err := json.Unmarshal(resp.Body, &parsed); err != nil {
-		return nil, fmt.Errorf("decode runpod gpu catalog: %w", err)
 	}
 
 	p.cacheMu.Lock()
@@ -548,22 +457,22 @@ func (p *runPodProvider) catalogForCount(callbackID string, headers map[string][
 	return parsed.GPUs, nil
 }
 
-func (p *runPodProvider) gpus(callbackID string, m *Model, fresh bool) ([]gpuOption, error) {
-	headers, err := p.authHeaders(false)
-	if err != nil {
-		return nil, err
+func (p *runPodProvider) gpus(_ string, m *Model, fresh bool) ([]gpuOption, error) {
+	if providerCredential(providerRunPod) == "" {
+		return nil, missingCredentialError(p)
 	}
 
 	counts := runPodCatalogCounts
 	if m != nil && len(m.GPUs) > 0 {
-		if c := distinctGPUCounts(m.GPUs); len(c) > 0 {
-			counts = c
+		if distinct := distinctGPUCounts(m.GPUs); len(distinct) > 0 {
+			counts = distinct
 		}
 	}
 
 	var dataCenter string
 	if m != nil && m.Volume != "" {
-		dataCenter, err = p.volumeDataCenter(callbackID, headers, m.Volume)
+		var err error
+		dataCenter, err = p.volumeDataCenter(m.Volume)
 		if err != nil {
 			return nil, err
 		}
@@ -571,30 +480,40 @@ func (p *runPodProvider) gpus(callbackID string, m *Model, fresh bool) ([]gpuOpt
 
 	out := []gpuOption{}
 	for _, count := range counts {
-		catalog, err := p.catalogForCount(callbackID, headers, count, fresh)
+		catalog, err := p.catalogForCount(count, fresh)
 		if err != nil {
 			return nil, err
 		}
-		for _, g := range catalog {
-			if !g.Secure || g.MaxCount.Secure < count {
+
+		for _, gpu := range catalog {
+			if !gpu.Secure || gpu.MaxCount.Secure < count {
 				continue
 			}
-			if g.Manufacturer != "" && g.Manufacturer != "NVIDIA" {
+			if gpu.Manufacturer != "" && gpu.Manufacturer != "NVIDIA" {
 				continue
 			}
-			available := g.Availability != "" && g.Availability != "NONE"
+
+			available := gpu.Availability != "" && gpu.Availability != "NONE"
 			if dataCenter != "" {
-				available = dataCenterAvailable(g.DataCenters, dataCenter)
+				available = false
+				for _, entry := range gpu.DataCenters {
+					if entry.ID == dataCenter {
+						available = entry.Availability != "" && entry.Availability != "NONE"
+						break
+					}
+				}
 			}
+
 			label := ""
-			if g.Name != "" {
-				label = fmt.Sprintf("%dx %s", count, g.Name)
+			if gpu.Name != "" {
+				label = fmt.Sprintf("%dx %s", count, gpu.Name)
 			}
+
 			out = append(out, gpuOption{
-				Name:       fmt.Sprintf("%dx%s", count, g.ID),
+				Name:       fmt.Sprintf("%dx%s", count, gpu.ID),
 				Label:      label,
-				MemoryGB:   g.Memory * count,
-				USDPerHour: math.Round(g.Price.Secure*float64(count)*1e4) / 1e4,
+				MemoryGB:   gpu.Memory * count,
+				USDPerHour: math.Round(gpu.Price.Secure*float64(count)*1e4) / 1e4,
 				Available:  available,
 			})
 		}
@@ -606,20 +525,11 @@ func distinctGPUCounts(gpus []string) []int {
 	seen := map[int]bool{}
 	var counts []int
 	for _, spec := range gpus {
-		if _, n, err := parseGPU(spec); err == nil && !seen[n] {
-			seen[n] = true
-			counts = append(counts, n)
+		if _, count, err := parseGPU(spec); err == nil && !seen[count] {
+			seen[count] = true
+			counts = append(counts, count)
 		}
 	}
 	slices.Sort(counts)
 	return counts
-}
-
-func dataCenterAvailable(dataCenters []rpDataCenterAvailability, dataCenter string) bool {
-	for _, entry := range dataCenters {
-		if entry.ID == dataCenter {
-			return entry.Availability != "" && entry.Availability != "NONE"
-		}
-	}
-	return false
 }

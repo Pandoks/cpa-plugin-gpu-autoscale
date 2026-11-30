@@ -9,7 +9,10 @@ import (
 	"time"
 )
 
-const gpuRetryAfter = int64(10 * 60)
+const (
+	gpuRetryAfter     = int64(10 * 60)
+	createGracePeriod = int64(2 * 60)
+)
 
 var errNoGPU = errors.New("no GPU available")
 
@@ -44,17 +47,27 @@ func ensureRunning(callbackID, id string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+
 	dep, err := findDeployment(callbackID, p, m)
 	if err != nil {
 		return "", err
 	}
+
 	now := time.Now().Unix()
 	if dep != nil && dep.Status == "running" {
-		syncDeployment(m, dep)
-		if _, runStart := modelStore.activity(m.ID); runStart == 0 {
-			modelStore.markRunning(m.ID, now)
+		matched, _ := modelStore.setDeploymentIf(
+			m.ID, m.DeployID, m.DeployName,
+			cmp.Or(dep.ID, m.DeployID), cmp.Or(dep.Name, m.DeployName),
+			cmp.Or(dep.GPU, m.GPU), cmp.Or(dep.Endpoint, m.Endpoint), m.EndpointKey,
+		)
+		if matched {
+			modelStore.clearCreateUncertain(m.ID)
+			modelStore.markLastRunning(m.ID, now)
+			if _, runStart := modelStore.activity(m.ID); runStart == 0 {
+				modelStore.markRunning(m.ID, now)
+			}
+			return "running", nil
 		}
-		return "running", nil
 	}
 	return ensureRunningLocked(callbackID, id)
 }
@@ -86,6 +99,18 @@ func ensureRunningLocked(callbackID, id string) (string, error) {
 
 func transition(callbackID string, p provider, m *Model, dep *deployment, now int64) (string, error) {
 	if dep == nil {
+		if m.DeployID == "" && m.DeployName != "" {
+			since := modelStore.createUncertainAt(m.ID)
+			if since == 0 {
+				since = now
+				modelStore.markCreateUncertain(m.ID, now)
+			}
+			if now-since < createGracePeriod {
+				return "deploying", nil
+			}
+			modelStore.clearCreateUncertain(m.ID)
+		}
+
 		gpus, err := availableGPUs(callbackID, p, m, now)
 		if err != nil {
 			return "", err
@@ -93,6 +118,7 @@ func transition(callbackID string, p provider, m *Model, dep *deployment, now in
 		return createOn(callbackID, p, m, gpus, now)
 	}
 
+	modelStore.clearCreateUncertain(m.ID)
 	syncDeployment(m, dep)
 	_, runStart := modelStore.activity(m.ID)
 
@@ -127,6 +153,10 @@ func transition(callbackID string, p provider, m *Model, dep *deployment, now in
 				modelStore.markRunning(m.ID, now)
 				return "deploying", nil
 			}
+			if errors.Is(startErr, errKeepDeployment) {
+				hostLog("warn", fmt.Sprintf("gpu-autoscale: start %s on %s deferred: %v", m.ID, m.GPU, startErr))
+				return "", startErr
+			}
 			if errors.Is(startErr, errReplace) {
 				hostLog("warn", fmt.Sprintf("gpu-autoscale: start %s on %s needs replacement: %v", m.ID, m.GPU, startErr))
 			} else {
@@ -144,6 +174,7 @@ func transition(callbackID string, p provider, m *Model, dep *deployment, now in
 		return createOn(callbackID, p, m, gpus, now)
 
 	case dep.Status == "running":
+		modelStore.markLastRunning(m.ID, now)
 		if runStart == 0 {
 			modelStore.markRunning(m.ID, now)
 		}
@@ -184,18 +215,32 @@ func createOn(callbackID string, p provider, m *Model, gpus []string, now int64)
 			hostLog("warn", fmt.Sprintf("gpu-autoscale: create %s on %s failed: %v", m.ID, gpu, err))
 			var httpErr *providerHTTPError
 			if !errors.As(err, &httpErr) {
+				modelStore.markCreateUncertain(m.ID, now)
 				return "", err
+			}
+			// A concurrent create may have won; adopt a live deployment under the saved name.
+			if existing, findErr := findDeployment(callbackID, p, m); findErr == nil && existing != nil {
+				return finishCreate(m, existing, now), nil
 			}
 			rejected = append(rejected, gpu+": "+err.Error())
 			continue
 		}
 
-		syncDeployment(m, created)
-		modelStore.markRunning(m.ID, now)
-		return dashboardStatus(created), nil
+		return finishCreate(m, created, now), nil
 	}
+	modelStore.clearCreateUncertain(m.ID)
 	unlinkDeployment(m)
 	return "", fmt.Errorf("could not create %s on any of its GPUs: %s", m.ID, strings.Join(rejected, "; "))
+}
+
+func finishCreate(m *Model, dep *deployment, now int64) string {
+	modelStore.clearCreateUncertain(m.ID)
+	syncDeployment(m, dep)
+	modelStore.markRunning(m.ID, now)
+	if dep.Status == "running" {
+		modelStore.markLastRunning(m.ID, now)
+	}
+	return dashboardStatus(dep)
 }
 
 func failedOn(m *Model, dep *deployment, now int64) {
@@ -237,6 +282,7 @@ func wakeModel(callbackID, id string) error {
 func sleepModel(callbackID, id string) error {
 	unlock := modelStore.lock(id)
 	defer unlock()
+
 	m, ok := modelStore.get(id)
 	if !ok {
 		return fmt.Errorf("model %q not found", id)
@@ -245,14 +291,16 @@ func sleepModel(callbackID, id string) error {
 	if err != nil {
 		return err
 	}
+
 	dep, err := findDeployment(callbackID, p, m)
 	if err != nil {
 		return err
 	}
-	if dep == nil || dep.stopped() {
+	if dep == nil || dep.stopped() || dep.Status == "stopping" {
 		modelStore.clearRunning(id)
 		return nil
 	}
+
 	if err := p.stop(callbackID, m, dep); err != nil {
 		return err
 	}
@@ -380,9 +428,10 @@ func runIdleSweep() {
 			}
 
 			if isProvisioning(dep.Status) {
-				if runStart == 0 {
+				since := max(runStart, modelStore.lastRunningAt(m.ID))
+				if since == 0 {
 					modelStore.markRunning(m.ID, now)
-				} else if now-runStart > stuckProvisionLimit {
+				} else if now-since > stuckProvisionLimit {
 					deleteStuck(p, m.ID, dep.ID)
 				}
 				continue
@@ -390,6 +439,8 @@ func runIdleSweep() {
 			if dep.Status != "running" {
 				continue
 			}
+
+			modelStore.markLastRunning(m.ID, now)
 
 			// Orphan adoption: start the idle clock on a running deployment seen after restart.
 			if lastUsed == 0 && runStart == 0 {
@@ -411,14 +462,26 @@ func isProvisioning(status string) bool {
 func deleteStuck(p provider, id, deployID string) {
 	unlock := modelStore.lock(id)
 	defer unlock()
+
 	m, ok := modelStore.get(id)
 	if !ok || m.Provider != p.id() || (m.DeployID != "" && m.DeployID != deployID) {
 		return
 	}
-	dep, err := findDeployment("", p, m)
-	if err != nil || dep == nil || dep.ID != deployID || dep.Status == "running" || dep.stopped() {
+	_, runStart := modelStore.activity(id)
+	since := max(runStart, modelStore.lastRunningAt(id))
+	if since == 0 || time.Now().Unix()-since <= stuckProvisionLimit {
 		return
 	}
+
+	dep, err := findDeployment("", p, m)
+	if err != nil || dep == nil || dep.ID != deployID || dep.stopped() || dep.Status == "stopping" {
+		return
+	}
+	if dep.Status == "running" {
+		modelStore.markLastRunning(id, time.Now().Unix())
+		return
+	}
+
 	if err := p.remove("", m, deployID); err == nil {
 		unlinkDeployment(m)
 		modelStore.clearRunning(id)

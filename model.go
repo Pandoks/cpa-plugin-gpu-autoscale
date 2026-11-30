@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -251,30 +252,33 @@ func parseGPU(s string) (gpu string, num int, err error) {
 }
 
 type store struct {
-	mu           sync.RWMutex
-	models       map[string]*Model
-	lastUsed     map[string]int64
-	runStart     map[string]int64
-	failedGPUs   map[string]map[string]int64
-	provisionErr map[string]string
-	path         string
-	dirty        bool
+	mu              sync.RWMutex
+	models          map[string]*Model
+	lastUsed        map[string]int64
+	runStart        map[string]int64
+	lastRunning     map[string]int64
+	createUncertain map[string]int64
+	failedGPUs      map[string]map[string]int64
+	provisionErr    map[string]string
+	path            string
+	dirty           bool
 
 	idLocksMu sync.Mutex
 	idLocks   map[string]*sync.Mutex
 }
 
 var modelStore = &store{
-	models:       map[string]*Model{},
-	lastUsed:     map[string]int64{},
-	runStart:     map[string]int64{},
-	failedGPUs:   map[string]map[string]int64{},
-	provisionErr: map[string]string{},
-	idLocks:      map[string]*sync.Mutex{},
+	models:          map[string]*Model{},
+	lastUsed:        map[string]int64{},
+	runStart:        map[string]int64{},
+	lastRunning:     map[string]int64{},
+	createUncertain: map[string]int64{},
+	failedGPUs:      map[string]map[string]int64{},
+	provisionErr:    map[string]string{},
+	idLocks:         map[string]*sync.Mutex{},
 }
 
-// lock serializes provision/wake/sleep/remove for one model id so they can't race into an
-// orphaned (billing-but-untracked) deployment.
+// lock serializes lifecycle operations per model id so they cannot orphan a deployment.
 func (s *store) lock(id string) func() {
 	s.idLocksMu.Lock()
 	l := s.idLocks[id]
@@ -352,6 +356,8 @@ func cloneModel(m *Model) *Model {
 	cp := *m
 	cp.GPUs = slices.Clone(m.GPUs)
 	cp.ExtraArgs = slices.Clone(m.ExtraArgs)
+	cp.GenerationConfig = maps.Clone(m.GenerationConfig)
+	cp.SpeculativeConfig = maps.Clone(m.SpeculativeConfig)
 	return &cp
 }
 
@@ -388,7 +394,7 @@ func (s *store) add(m *Model) error {
 	if _, exists := s.models[m.ID]; exists {
 		return fmt.Errorf("model %q already exists", m.ID)
 	}
-	s.models[m.ID] = m
+	s.models[m.ID] = cloneModel(m)
 	if err := s.saveLocked(); err != nil {
 		delete(s.models, m.ID)
 		return err
@@ -403,7 +409,7 @@ func (s *store) update(m *Model) error {
 	if !exists {
 		return fmt.Errorf("model %q not found", m.ID)
 	}
-	s.models[m.ID] = m
+	s.models[m.ID] = cloneModel(m)
 	if err := s.saveLocked(); err != nil {
 		s.models[m.ID] = old
 		return err
@@ -421,6 +427,8 @@ func (s *store) remove(id string) (*Model, bool) {
 	delete(s.models, id)
 	delete(s.lastUsed, id)
 	delete(s.runStart, id)
+	delete(s.lastRunning, id)
+	delete(s.createUncertain, id)
 	delete(s.failedGPUs, id)
 	delete(s.provisionErr, id)
 	if err := s.saveLocked(); err != nil {
@@ -431,16 +439,30 @@ func (s *store) remove(id string) (*Model, bool) {
 }
 
 func (s *store) setDeployment(id, deployID, deployName, gpu, endpoint, endpointKey string) error {
+	_, err := s.writeDeployment(id, false, "", "", deployID, deployName, gpu, endpoint, endpointKey)
+	return err
+}
+
+func (s *store) setDeploymentIf(id, expectedDeployID, expectedDeployName, deployID, deployName, gpu, endpoint, endpointKey string) (bool, error) {
+	return s.writeDeployment(id, true, expectedDeployID, expectedDeployName, deployID, deployName, gpu, endpoint, endpointKey)
+}
+
+func (s *store) writeDeployment(id string, checkExpected bool, expectedDeployID, expectedDeployName, deployID, deployName, gpu, endpoint, endpointKey string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	m, ok := s.models[id]
 	if !ok {
-		return nil
+		return false, nil
 	}
+	if checkExpected && (m.DeployID != expectedDeployID || m.DeployName != expectedDeployName) {
+		return false, nil
+	}
+
 	unchanged := m.DeployID == deployID && m.DeployName == deployName && m.GPU == gpu && m.Endpoint == endpoint && m.EndpointKey == endpointKey
 	if unchanged && !s.dirty {
-		return nil
+		return true, nil
 	}
+
 	m.DeployID = deployID
 	m.DeployName = deployName
 	m.GPU = gpu
@@ -449,9 +471,9 @@ func (s *store) setDeployment(id, deployID, deployName, gpu, endpoint, endpointK
 	if err := s.saveLocked(); err != nil {
 		s.dirty = true
 		hostLog("error", fmt.Sprintf("gpu-autoscale: persist deploy linkage %s: %v", id, err))
-		return err
+		return true, err
 	}
-	return nil
+	return true, nil
 }
 
 func (s *store) markUsed(id string, now int64) {
@@ -470,10 +492,51 @@ func (s *store) markRunning(id string, now int64) {
 	}
 }
 
+func (s *store) markLastRunning(id string, now int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.models[id]; ok {
+		if s.lastRunning == nil {
+			s.lastRunning = map[string]int64{}
+		}
+		s.lastRunning[id] = now
+	}
+}
+
+func (s *store) lastRunningAt(id string) int64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.lastRunning[id]
+}
+
 func (s *store) clearRunning(id string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.runStart, id)
+	delete(s.lastRunning, id)
+}
+
+func (s *store) markCreateUncertain(id string, now int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.models[id]; ok {
+		if s.createUncertain == nil {
+			s.createUncertain = map[string]int64{}
+		}
+		s.createUncertain[id] = now
+	}
+}
+
+func (s *store) createUncertainAt(id string) int64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.createUncertain[id]
+}
+
+func (s *store) clearCreateUncertain(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.createUncertain, id)
 }
 
 func (s *store) markGPUFailed(id, gpu string, now int64) {
@@ -533,14 +596,17 @@ func (m *Model) toModelInfo() pluginapi.ModelInfo {
 	if name == "" {
 		name = m.ID
 	}
+
 	displayName := m.DisplayName
 	if displayName == "" {
 		displayName = m.ID
 	}
+
 	providerLabel := m.Provider
 	if p, err := lookupProvider(m.Provider); err == nil {
 		providerLabel = p.label()
 	}
+
 	return pluginapi.ModelInfo{
 		ID:                         m.ID,
 		Object:                     "model",

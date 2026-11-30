@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"crypto"
 	"crypto/rand"
@@ -12,52 +13,44 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"net/http"
 	"net/url"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
 const (
 	nebiusAPI      = "https://api.nebius.cloud"
 	nebiusTokenURL = "https://auth.eu.nebius.com/oauth2/token/exchange"
 
-	nebiusCacheDir       = "/hf-cache"
-	nebiusJWTExpiry      = 5 * time.Minute
-	nebiusMaxTokenMargin = 5 * time.Minute
-	nebiusSingleGPUShm   = int64(16) << 30
-	nebiusMultiGPUShm    = int64(32) << 30
+	nebiusCacheDir                   = "/hf-cache"
+	nebiusJWTExpiry                  = 5 * time.Minute
+	nebiusMaxTokenMargin             = 5 * time.Minute
+	nebiusSingleGPUSharedMemoryBytes = int64(16) << 30
+	nebiusMultiGPUSharedMemoryBytes  = int64(32) << 30
 )
 
-// Static on-demand USD/GPU-hour rates (Nebius has no simple list-price endpoint; source: docs.nebius.com/compute/resources/pricing, 2026-11-30).
-var nebiusGPUPricePerHour = map[string]float64{
-	"gpu-b300-sxm":   9.50,
-	"gpu-b200-sxm":   8.50,
-	"gpu-b200-sxm-a": 8.50,
-	"gpu-rtx6000":    1.80,
-	"gpu-rtx6000-a":  1.80,
-	"gpu-h200-sxm":   5.40,
-	"gpu-h100-sxm":   4.50,
-	"gpu-l40s-a":     1.35,
-	"gpu-l40s-d":     1.35,
+type nebiusPlatformInfo struct {
+	label      string
+	usdPerHour float64
 }
 
-var nebiusPlatformLabel = map[string]string{
-	"gpu-b300-sxm":   "B300",
-	"gpu-b200-sxm":   "B200",
-	"gpu-b200-sxm-a": "B200",
-	"gpu-rtx6000":    "RTX PRO 6000",
-	"gpu-rtx6000-a":  "RTX PRO 6000",
-	"gpu-h200-sxm":   "H200",
-	"gpu-h100-sxm":   "H100",
-	"gpu-l40s-a":     "L40S",
-	"gpu-l40s-d":     "L40S",
+// Static on-demand USD/GPU-hour rates (Nebius has no simple list-price endpoint; source: docs.nebius.com/compute/resources/pricing, 2026-11-30).
+var nebiusPlatforms = map[string]nebiusPlatformInfo{
+	"gpu-b300-sxm":   {label: "B300", usdPerHour: 9.50},
+	"gpu-b200-sxm":   {label: "B200", usdPerHour: 8.50},
+	"gpu-b200-sxm-a": {label: "B200", usdPerHour: 8.50},
+	"gpu-rtx6000":    {label: "RTX PRO 6000", usdPerHour: 1.80},
+	"gpu-rtx6000-a":  {label: "RTX PRO 6000", usdPerHour: 1.80},
+	"gpu-h200-sxm":   {label: "H200", usdPerHour: 5.40},
+	"gpu-h100-sxm":   {label: "H100", usdPerHour: 4.50},
+	"gpu-l40s-a":     {label: "L40S", usdPerHour: 1.35},
+	"gpu-l40s-d":     {label: "L40S", usdPerHour: 1.35},
 }
 
 type nebiusProvider struct {
@@ -68,15 +61,13 @@ type nebiusProvider struct {
 	tokenMu        sync.Mutex
 	accessToken    string
 	tokenRefreshAt time.Time
-	tokenCredHash  [32]byte
 
-	gpuMu        sync.Mutex
-	gpuCache     []gpuOption
-	gpuCacheTime time.Time
-	gpuCacheProj string
-	projID       string
-	projTenantID string
-	projRegion   string
+	gpuMu           sync.Mutex
+	gpuCache        []gpuOption
+	gpuCacheTime    time.Time
+	projectID       string
+	projectTenantID string
+	projectRegion   string
 
 	ready readinessCache
 }
@@ -93,6 +84,11 @@ func (p *nebiusProvider) id() string        { return providerNebius }
 func (p *nebiusProvider) label() string     { return "Nebius" }
 func (p *nebiusProvider) coldStart() string { return "~5-10 min" }
 
+func (p *nebiusProvider) validateCredential(raw string) error {
+	_, err := parseNebiusCredentials(raw)
+	return err
+}
+
 func (p *nebiusProvider) upstream(m *Model, anthropic bool) (string, map[string][]string, string) {
 	return selfHostedUpstream(m, anthropic)
 }
@@ -101,16 +97,14 @@ func (p *nebiusProvider) resetCache() {
 	p.tokenMu.Lock()
 	p.accessToken = ""
 	p.tokenRefreshAt = time.Time{}
-	p.tokenCredHash = [32]byte{}
 	p.tokenMu.Unlock()
 
 	p.gpuMu.Lock()
 	p.gpuCache = nil
 	p.gpuCacheTime = time.Time{}
-	p.gpuCacheProj = ""
-	p.projID = ""
-	p.projTenantID = ""
-	p.projRegion = ""
+	p.projectID = ""
+	p.projectTenantID = ""
+	p.projectRegion = ""
 	p.gpuMu.Unlock()
 
 	p.ready.reset()
@@ -128,7 +122,8 @@ func parseNebiusCredentials(raw string) (*nebiusCredentials, error) {
 	if trimmed == "" {
 		return nil, errors.New("empty Nebius credentials JSON")
 	}
-	var doc struct {
+
+	var document struct {
 		SubjectCredentials *struct {
 			Alg        string `json:"alg"`
 			PrivateKey string `json:"private-key"`
@@ -137,19 +132,21 @@ func parseNebiusCredentials(raw string) (*nebiusCredentials, error) {
 			Sub        string `json:"sub"`
 		} `json:"subject-credentials"`
 	}
-	if err := json.Unmarshal([]byte(trimmed), &doc); err != nil {
+	if err := json.Unmarshal([]byte(trimmed), &document); err != nil {
 		return nil, fmt.Errorf("invalid Nebius credentials JSON: %w", err)
 	}
-	if doc.SubjectCredentials == nil {
+	if document.SubjectCredentials == nil {
 		return nil, errors.New("Nebius credentials JSON missing subject-credentials")
 	}
-	sc := doc.SubjectCredentials
-	if sc.Alg != "" && sc.Alg != "RS256" {
-		return nil, fmt.Errorf("unsupported Nebius credentials algorithm %q (expected RS256)", sc.Alg)
+
+	subject := document.SubjectCredentials
+	if subject.Alg != "" && subject.Alg != "RS256" {
+		return nil, fmt.Errorf("unsupported Nebius credentials algorithm %q (expected RS256)", subject.Alg)
 	}
-	kid := strings.TrimSpace(sc.KID)
-	iss := strings.TrimSpace(sc.Iss)
-	sub := strings.TrimSpace(sc.Sub)
+
+	kid := strings.TrimSpace(subject.KID)
+	iss := strings.TrimSpace(subject.Iss)
+	sub := strings.TrimSpace(subject.Sub)
 	if kid == "" {
 		return nil, errors.New("Nebius credentials missing subject-credentials.kid")
 	}
@@ -159,34 +156,26 @@ func parseNebiusCredentials(raw string) (*nebiusCredentials, error) {
 	if sub == "" {
 		return nil, errors.New("Nebius credentials missing subject-credentials.sub")
 	}
-	block, _ := pem.Decode([]byte(sc.PrivateKey))
+
+	block, _ := pem.Decode([]byte(subject.PrivateKey))
 	if block == nil {
 		return nil, errors.New("Nebius credentials subject-credentials.private-key is not valid PEM")
 	}
-	key, err := parseRSAPrivateKey(block.Bytes)
-	if err != nil {
-		return nil, err
-	}
-	return &nebiusCredentials{key: key, kid: kid, iss: iss, sub: sub}, nil
-}
 
-func parseRSAPrivateKey(der []byte) (*rsa.PrivateKey, error) {
-	if parsed, err := x509.ParsePKCS8PrivateKey(der); err == nil {
-		rsaKey, ok := parsed.(*rsa.PrivateKey)
+	var rsaKey *rsa.PrivateKey
+	if parsed, err := x509.ParsePKCS8PrivateKey(block.Bytes); err == nil {
+		var ok bool
+		rsaKey, ok = parsed.(*rsa.PrivateKey)
 		if !ok {
 			return nil, errors.New("Nebius private key must be RSA")
 		}
-		return rsaKey, nil
+	} else if parsed, err := x509.ParsePKCS1PrivateKey(block.Bytes); err == nil {
+		rsaKey = parsed
+	} else {
+		return nil, errors.New("Nebius private key is not a valid PKCS#8 or PKCS#1 RSA key")
 	}
-	if rsaKey, err := x509.ParsePKCS1PrivateKey(der); err == nil {
-		return rsaKey, nil
-	}
-	return nil, errors.New("Nebius private key is not a valid PKCS#8 or PKCS#1 RSA key")
-}
 
-func (p *nebiusProvider) validateCredential(raw string) error {
-	_, err := parseNebiusCredentials(raw)
-	return err
+	return &nebiusCredentials{key: rsaKey, kid: kid, iss: iss, sub: sub}, nil
 }
 
 func (c *nebiusCredentials) signJWT(now time.Time) (string, error) {
@@ -198,6 +187,7 @@ func (c *nebiusCredentials) signJWT(now time.Time) (string, error) {
 	if err != nil {
 		return "", err
 	}
+
 	issuedAt := now.Unix()
 	payload, err := json.Marshal(struct {
 		Iss string `json:"iss"`
@@ -208,16 +198,17 @@ func (c *nebiusCredentials) signJWT(now time.Time) (string, error) {
 	if err != nil {
 		return "", err
 	}
+
 	signingInput := base64.RawURLEncoding.EncodeToString(header) + "." + base64.RawURLEncoding.EncodeToString(payload)
 	digest := sha256.Sum256([]byte(signingInput))
-	sig, err := rsa.SignPKCS1v15(rand.Reader, c.key, crypto.SHA256, digest[:])
+	signature, err := rsa.SignPKCS1v15(rand.Reader, c.key, crypto.SHA256, digest[:])
 	if err != nil {
 		return "", fmt.Errorf("sign Nebius JWT: %w", err)
 	}
-	return signingInput + "." + base64.RawURLEncoding.EncodeToString(sig), nil
+	return signingInput + "." + base64.RawURLEncoding.EncodeToString(signature), nil
 }
 
-func (p *nebiusProvider) requireConfig() (string, error) {
+func (p *nebiusProvider) requireProjectID() (string, error) {
 	if providerCredential(providerNebius) == "" {
 		return "", missingCredentialError(p)
 	}
@@ -228,26 +219,25 @@ func (p *nebiusProvider) requireConfig() (string, error) {
 	return projectID, nil
 }
 
-func (p *nebiusProvider) bearerToken(callbackID, failedToken string) (string, error) {
+func (p *nebiusProvider) bearerToken(failedToken string) (string, error) {
 	raw := providerCredential(providerNebius)
 	if raw == "" {
 		return "", missingCredentialError(p)
 	}
-	credHash := sha256.Sum256([]byte(raw))
 
 	p.tokenMu.Lock()
 	defer p.tokenMu.Unlock()
 
 	now := time.Now()
-	if p.accessToken != "" && p.tokenCredHash == credHash && now.Before(p.tokenRefreshAt) && (failedToken == "" || p.accessToken != failedToken) {
+	if p.accessToken != "" && now.Before(p.tokenRefreshAt) && (failedToken == "" || p.accessToken != failedToken) {
 		return p.accessToken, nil
 	}
 
-	creds, err := parseNebiusCredentials(raw)
+	credentials, err := parseNebiusCredentials(raw)
 	if err != nil {
 		return "", err
 	}
-	assertion, err := creds.signJWT(now)
+	assertion, err := credentials.signJWT(now)
 	if err != nil {
 		return "", err
 	}
@@ -258,15 +248,15 @@ func (p *nebiusProvider) bearerToken(callbackID, failedToken string) (string, er
 		"subject_token":        {assertion},
 		"subject_token_type":   {"urn:ietf:params:oauth:token-type:jwt"},
 	}.Encode()
-	headers := map[string][]string{
-		"Content-Type": {"application/x-www-form-urlencoded"},
-	}
-	resp, err := p.do(context.Background(), callbackID, "POST", p.tokenURL, headers, []byte(form))
+	headers := map[string][]string{"Content-Type": {"application/x-www-form-urlencoded"}}
+
+	// Empty callback id keeps signed JWTs and access tokens out of CPA request logs.
+	resp, err := p.do(context.Background(), "", "POST", p.tokenURL, headers, []byte(form))
 	if err != nil {
 		return "", err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", nebiusAPIError(resp.StatusCode, resp.Body)
+		return "", nebiusError(resp.StatusCode, resp.Body)
 	}
 
 	var parsed struct {
@@ -281,7 +271,6 @@ func (p *nebiusProvider) bearerToken(callbackID, failedToken string) (string, er
 	}
 
 	p.accessToken = parsed.AccessToken
-	p.tokenCredHash = credHash
 	if parsed.ExpiresIn > 0 {
 		ttl := time.Duration(parsed.ExpiresIn) * time.Second
 		margin := min(nebiusMaxTokenMargin, ttl/2)
@@ -292,51 +281,43 @@ func (p *nebiusProvider) bearerToken(callbackID, failedToken string) (string, er
 	return p.accessToken, nil
 }
 
-func (p *nebiusProvider) doAPI(callbackID, method, endpointPath string, body []byte) (*pluginapi.HTTPResponse, error) {
-	token, err := p.bearerToken(callbackID, "")
-	if err != nil {
-		return nil, err
-	}
-	reqHeaders := func(tok string) map[string][]string {
-		headers := map[string][]string{
-			"Authorization": {"Bearer " + tok},
-		}
-		if body != nil {
-			headers["Content-Type"] = []string{"application/json"}
-		}
-		return headers
-	}
-
-	resp, err := p.do(context.Background(), callbackID, method, p.baseURL+endpointPath, reqHeaders(token), body)
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode == http.StatusUnauthorized {
-		token, err = p.bearerToken(callbackID, token)
-		if err != nil {
-			return nil, err
-		}
-		resp, err = p.do(context.Background(), callbackID, method, p.baseURL+endpointPath, reqHeaders(token), body)
-	}
-	return resp, err
-}
-
-// flexInt64 decodes proto3 JSON int64 fields whether encoded as strings or numbers.
-type flexInt64 int64
-
-func (n *flexInt64) UnmarshalJSON(data []byte) error {
-	s := strings.TrimSpace(string(data))
-	if s == "" || s == "null" {
-		*n = 0
-		return nil
-	}
-	s = strings.Trim(s, `"`)
-	v, err := strconv.ParseInt(s, 10, 64)
+// Empty callback id keeps authToken and IAM tokens out of CPA request logs.
+func (p *nebiusProvider) doJSON(method, endpointPath string, reqBody, out any) error {
+	token, err := p.bearerToken("")
 	if err != nil {
 		return err
 	}
-	*n = flexInt64(v)
-	return nil
+
+	headers := map[string][]string{"Authorization": {"Bearer " + token}}
+	err = doJSON(p.do, providerNebius, "", method, p.baseURL+endpointPath, headers, reqBody, out)
+	if isHTTPStatus(err, http.StatusUnauthorized) {
+		token, err = p.bearerToken(token)
+		if err != nil {
+			return err
+		}
+		headers = map[string][]string{"Authorization": {"Bearer " + token}}
+		err = doJSON(p.do, providerNebius, "", method, p.baseURL+endpointPath, headers, reqBody, out)
+	}
+
+	var httpErr *providerHTTPError
+	if errors.As(err, &httpErr) {
+		return nebiusError(httpErr.status, httpErr.body)
+	}
+	return err
+}
+
+type nebiusServiceError struct {
+	Code         string `json:"code"`
+	QuotaFailure *struct {
+		Violations []struct {
+			Quota     string `json:"quota"`
+			Limit     string `json:"limit"`
+			Requested string `json:"requested"`
+			Region    string `json:"region"`
+		} `json:"violations"`
+	} `json:"quotaFailure"`
+	OperationConflict json.RawMessage `json:"operationConflict"`
+	BadResourceState  json.RawMessage `json:"badResourceState"`
 }
 
 type nebiusRPCStatus struct {
@@ -345,181 +326,77 @@ type nebiusRPCStatus struct {
 	Details []nebiusServiceError `json:"details"`
 }
 
-type nebiusServiceError struct {
-	Code         string `json:"code"`
-	Service      string `json:"service"`
-	QuotaFailure *struct {
-		Violations []struct {
-			Quota     string `json:"quota"`
-			Message   string `json:"message"`
-			Limit     string `json:"limit"`
-			Requested string `json:"requested"`
-			Region    string `json:"region"`
-		} `json:"violations"`
-	} `json:"quotaFailure"`
-	NotEnoughResources *struct {
-		Violations []struct {
-			ResourceType string `json:"resourceType"`
-			Message      string `json:"message"`
-			Requested    string `json:"requested"`
-		} `json:"violations"`
-	} `json:"notEnoughResources"`
-	BadRequest *struct {
-		Violations []struct {
-			Field   string `json:"field"`
-			Message string `json:"message"`
-		} `json:"violations"`
-	} `json:"badRequest"`
-	BadResourceState *struct {
-		Message string `json:"message"`
-	} `json:"badResourceState"`
-	ResourceConflict *struct {
-		Message string `json:"message"`
-	} `json:"resourceConflict"`
-	OperationConflict *struct {
-		ConflictingOperationID string `json:"conflictingOperationId"`
-	} `json:"operationConflict"`
+type nebiusOperation struct {
+	ResourceID string           `json:"resourceId"`
+	Status     *nebiusRPCStatus `json:"status"`
 }
 
-func formatServiceError(se *nebiusServiceError) string {
-	if se == nil {
+func formatNebiusQuota(serviceError *nebiusServiceError) string {
+	if serviceError == nil || serviceError.QuotaFailure == nil {
 		return ""
 	}
 	var parts []string
-	if se.QuotaFailure != nil {
-		for _, v := range se.QuotaFailure.Violations {
-			var detail []string
-			if v.Quota != "" {
-				detail = append(detail, "quota "+v.Quota)
-			}
-			if v.Limit != "" {
-				detail = append(detail, "limit "+v.Limit)
-			}
-			if v.Requested != "" {
-				detail = append(detail, "requested "+v.Requested)
-			}
-			if v.Region != "" {
-				detail = append(detail, v.Region)
-			}
-			if v.Message != "" {
-				detail = append(detail, v.Message)
-			}
-			if len(detail) > 0 {
-				parts = append(parts, strings.Join(detail, ", "))
+	for _, violation := range serviceError.QuotaFailure.Violations {
+		var fields []string
+		for _, pair := range [][2]string{
+			{"quota ", violation.Quota},
+			{"limit ", violation.Limit},
+			{"requested ", violation.Requested},
+			{"", violation.Region},
+		} {
+			if pair[1] != "" {
+				fields = append(fields, pair[0]+pair[1])
 			}
 		}
-	}
-	if se.NotEnoughResources != nil {
-		for _, v := range se.NotEnoughResources.Violations {
-			var detail []string
-			if v.ResourceType != "" {
-				detail = append(detail, v.ResourceType)
-			}
-			if v.Requested != "" {
-				detail = append(detail, "requested "+v.Requested)
-			}
-			if v.Message != "" {
-				detail = append(detail, v.Message)
-			}
-			if len(detail) > 0 {
-				parts = append(parts, strings.Join(detail, ", "))
-			}
+		if len(fields) > 0 {
+			parts = append(parts, strings.Join(fields, ", "))
 		}
 	}
-	if se.BadRequest != nil {
-		for _, v := range se.BadRequest.Violations {
-			if v.Field != "" && v.Message != "" {
-				parts = append(parts, v.Field+": "+v.Message)
-			} else if v.Message != "" {
-				parts = append(parts, v.Message)
-			}
-		}
-	}
-	if se.BadResourceState != nil && se.BadResourceState.Message != "" {
-		parts = append(parts, se.BadResourceState.Message)
-	}
-	if se.ResourceConflict != nil && se.ResourceConflict.Message != "" {
-		parts = append(parts, se.ResourceConflict.Message)
-	}
-	if se.OperationConflict != nil {
-		parts = append(parts, "conflicting operation in progress")
-	}
-	if len(parts) > 0 {
-		if se.Code != "" {
-			return se.Code + ": " + strings.Join(parts, "; ")
-		}
-		return strings.Join(parts, "; ")
-	}
-	return se.Code
+	return strings.Join(parts, "; ")
 }
 
-func formatRPCStatus(st *nebiusRPCStatus) string {
-	if st == nil {
+func formatNebiusStatus(status *nebiusRPCStatus) string {
+	if status == nil {
 		return ""
 	}
-	var detailParts []string
-	for i := range st.Details {
-		if s := formatServiceError(&st.Details[i]); s != "" {
-			detailParts = append(detailParts, s)
+	var parts []string
+	if message := strings.TrimSpace(status.Message); message != "" {
+		parts = append(parts, message)
+	}
+	for i := range status.Details {
+		if quota := formatNebiusQuota(&status.Details[i]); quota != "" {
+			parts = append(parts, quota)
 		}
 	}
-	msg := strings.TrimSpace(st.Message)
-	if len(detailParts) > 0 {
-		joined := strings.Join(detailParts, "; ")
-		if msg != "" && !strings.Contains(strings.ToLower(joined), strings.ToLower(msg)) {
-			return msg + ": " + joined
-		}
-		return joined
-	}
-	return msg
+	return strings.Join(parts, ": ")
 }
 
-func nebiusAPIError(status int, body []byte) error {
-	var rpcErr nebiusRPCStatus
-	if json.Unmarshal(body, &rpcErr) == nil {
-		if summary := formatRPCStatus(&rpcErr); summary != "" {
-			return providerError(providerNebius, status, []byte(summary))
-		}
-	}
-	var oauthErr struct {
-		Error            string `json:"error"`
-		ErrorDescription string `json:"error_description"`
-		Message          string `json:"message"`
-	}
-	if json.Unmarshal(body, &oauthErr) == nil {
-		switch {
-		case oauthErr.ErrorDescription != "" && oauthErr.Error != "":
-			return providerError(providerNebius, status, []byte(oauthErr.Error+": "+oauthErr.ErrorDescription))
-		case oauthErr.ErrorDescription != "":
-			return providerError(providerNebius, status, []byte(oauthErr.ErrorDescription))
-		case oauthErr.Message != "":
-			return providerError(providerNebius, status, []byte(oauthErr.Message))
-		case oauthErr.Error != "":
-			return providerError(providerNebius, status, []byte(oauthErr.Error))
+func nebiusError(status int, body []byte) error {
+	var rpcStatus nebiusRPCStatus
+	if json.Unmarshal(body, &rpcStatus) == nil {
+		if summary := formatNebiusStatus(&rpcStatus); summary != "" {
+			formatted := providerError(providerNebius, status, []byte(summary)).(*providerHTTPError)
+			formatted.body = body
+			return formatted
 		}
 	}
 	return providerError(providerNebius, status, body)
 }
 
-type nebiusOperation struct {
-	ID         string           `json:"id"`
-	ResourceID string           `json:"resourceId"`
-	Status     *nebiusRPCStatus `json:"status"`
+func nebiusOperationError(status *nebiusRPCStatus) error {
+	message := cmp.Or(formatNebiusStatus(status), fmt.Sprintf("operation failed with code %d", status.Code))
+	return providerError(providerNebius, http.StatusOK, []byte(message))
 }
 
-func decodeNebiusOperation(statusCode int, body []byte) (*nebiusOperation, error) {
-	var op nebiusOperation
-	if err := json.Unmarshal(body, &op); err != nil {
-		return nil, fmt.Errorf("decode Nebius operation: %w", err)
+func isNebiusKeepStartStatus(status *nebiusRPCStatus) bool {
+	if status == nil {
+		return false
 	}
-	if op.Status != nil && op.Status.Code != 0 {
-		msg := formatRPCStatus(op.Status)
-		if msg == "" {
-			msg = fmt.Sprintf("operation failed with code %d", op.Status.Code)
-		}
-		return nil, providerError(providerNebius, statusCode, []byte(msg))
-	}
-	return &op, nil
+	return slices.ContainsFunc(status.Details, func(detail nebiusServiceError) bool {
+		return detail.Code == "OperationConflict" || detail.Code == "BadResourceState" ||
+			(len(detail.OperationConflict) > 0 && string(detail.OperationConflict) != "null") ||
+			(len(detail.BadResourceState) > 0 && string(detail.BadResourceState) != "null")
+	})
 }
 
 type nebiusEndpoint struct {
@@ -543,39 +420,39 @@ type nebiusEndpoint struct {
 	} `json:"status"`
 }
 
-func (ep *nebiusEndpoint) httpsURL() string {
-	for _, raw := range ep.Status.PublicEndpoints {
-		u := strings.TrimSpace(raw)
-		if strings.HasPrefix(u, "https://") {
-			return strings.TrimRight(u, "/")
+func (endpoint *nebiusEndpoint) httpsURL() string {
+	for _, raw := range endpoint.Status.PublicEndpoints {
+		trimmed := strings.TrimSpace(raw)
+		if strings.HasPrefix(trimmed, "https://") {
+			return strings.TrimRight(trimmed, "/")
 		}
 	}
 	return ""
 }
 
-func (ep *nebiusEndpoint) failReason() string {
-	sd := ep.Status.StateDetails
-	if sd == nil {
+func (endpoint *nebiusEndpoint) failReason() string {
+	details := endpoint.Status.StateDetails
+	if details == nil {
 		return ""
 	}
 	var parts []string
-	if sd.Code != "" {
-		parts = append(parts, sd.Code)
+	if details.Code != "" {
+		parts = append(parts, details.Code)
 	}
-	if msg := strings.TrimSpace(sd.Message); msg != "" {
-		parts = append(parts, msg)
+	if message := strings.TrimSpace(details.Message); message != "" {
+		parts = append(parts, message)
 	}
-	if se := formatServiceError(sd.ServiceError); se != "" && !strings.Contains(strings.Join(parts, ": "), se) {
-		parts = append(parts, se)
+	if quota := formatNebiusQuota(details.ServiceError); quota != "" {
+		parts = append(parts, quota)
 	}
 	return strings.Join(parts, ": ")
 }
 
-func (ep *nebiusEndpoint) gpuConfig() string {
-	if ep.Spec.Platform == "" || ep.Spec.Preset == "" {
+func (endpoint *nebiusEndpoint) gpuConfig() string {
+	if endpoint.Spec.Platform == "" || endpoint.Spec.Preset == "" {
 		return ""
 	}
-	prefix, _, ok := strings.Cut(ep.Spec.Preset, "gpu-")
+	prefix, _, ok := strings.Cut(endpoint.Spec.Preset, "gpu-")
 	if !ok {
 		return ""
 	}
@@ -583,74 +460,89 @@ func (ep *nebiusEndpoint) gpuConfig() string {
 	if err != nil || count <= 0 {
 		return ""
 	}
-	return fmt.Sprintf("%dx%s/%s", count, ep.Spec.Platform, ep.Spec.Preset)
+	return fmt.Sprintf("%dx%s/%s", count, endpoint.Spec.Platform, endpoint.Spec.Preset)
 }
 
-func (p *nebiusProvider) getEndpoint(callbackID, projectID string, m *Model) (*nebiusEndpoint, error) {
-	var path string
+func (p *nebiusProvider) getEndpoint(m *Model) (*nebiusEndpoint, error) {
+	var endpointPath string
 	if m.DeployID != "" {
-		path = "/ai/v1/endpoints/" + url.PathEscape(m.DeployID)
+		endpointPath = "/ai/v1/endpoints/" + url.PathEscape(m.DeployID)
 	} else {
+		projectID, err := p.requireProjectID()
+		if err != nil {
+			return nil, err
+		}
 		query := url.Values{
 			"parentId": {projectID},
 			"name":     {m.DeployName},
 		}.Encode()
-		path = "/ai/v1/endpoints/get-by-name?" + query
+		endpointPath = "/ai/v1/endpoints/get-by-name?" + query
 	}
-	resp, err := p.doAPI(callbackID, "GET", path, nil)
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode == http.StatusNotFound {
+
+	var endpoint nebiusEndpoint
+	err := p.doJSON("GET", endpointPath, nil, &endpoint)
+	if isHTTPStatus(err, http.StatusNotFound) {
 		return nil, nil
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, nebiusAPIError(resp.StatusCode, resp.Body)
-	}
-	var ep nebiusEndpoint
-	if err := json.Unmarshal(resp.Body, &ep); err != nil {
-		return nil, fmt.Errorf("decode Nebius endpoint: %w", err)
-	}
-	return &ep, nil
-}
-
-func (p *nebiusProvider) status(callbackID string, models []*Model) (map[string]*deployment, error) {
-	projectID, err := p.requireConfig()
 	if err != nil {
 		return nil, err
 	}
+	return &endpoint, nil
+}
+
+func (p *nebiusProvider) status(_ string, models []*Model) (map[string]*deployment, error) {
+	if providerCredential(providerNebius) == "" {
+		return nil, missingCredentialError(p)
+	}
+
 	out := make(map[string]*deployment, len(models))
 	for _, m := range models {
 		if m.DeployID == "" && m.DeployName == "" {
 			continue
 		}
-		ep, err := p.getEndpoint(callbackID, projectID, m)
-		if err != nil {
-			return nil, err
-		}
-		if ep == nil {
-			continue
-		}
-		if ep.Status.State != "RUNNING" {
-			p.ready.drop(ep.Metadata.ID)
-		}
-		if ep.Status.State == "DELETING" {
+		if m.DeployID != "" && m.Endpoint != "" && p.ready.isReady(m.DeployID) {
+			out[m.ID] = &deployment{
+				ID:       m.DeployID,
+				Name:     m.DeployName,
+				Status:   "running",
+				Endpoint: m.Endpoint,
+				GPU:      m.GPU,
+			}
 			continue
 		}
 
-		endpointURL := ep.httpsURL()
+		endpoint, err := p.getEndpoint(m)
+		if err != nil {
+			return nil, err
+		}
+		if endpoint == nil {
+			if m.DeployID != "" {
+				p.ready.drop(m.DeployID)
+			}
+			continue
+		}
+		if endpoint.Status.State != "RUNNING" {
+			p.ready.drop(endpoint.Metadata.ID)
+		}
+		if endpoint.Status.State == "DELETING" {
+			continue
+		}
+
+		endpointURL := endpoint.httpsURL()
 		var normalized string
-		switch ep.Status.State {
+		switch endpoint.Status.State {
 		case "RUNNING":
-			if endpointURL != "" && p.ready.check(p.do, callbackID, ep.Metadata.ID, endpointURL, m.EndpointKey) {
+			if endpointURL != "" && p.ready.check(p.do, endpoint.Metadata.ID, endpointURL, m.EndpointKey) {
 				normalized = "running"
 			} else {
 				normalized = "initializing"
 			}
 		case "IMAGE_PULLING":
 			normalized = "downloading"
-		case "STOPPED", "STOPPING":
+		case "STOPPED":
 			normalized = "stopped"
+		case "STOPPING":
+			normalized = "stopping"
 		case "ERROR":
 			normalized = "failed"
 		default:
@@ -658,17 +550,17 @@ func (p *nebiusProvider) status(callbackID string, models []*Model) (map[string]
 		}
 
 		var updatedAt int64
-		if t, err := time.Parse(time.RFC3339Nano, ep.Metadata.UpdatedAt); err == nil {
-			updatedAt = t.Unix()
+		if parsed, err := time.Parse(time.RFC3339Nano, endpoint.Metadata.UpdatedAt); err == nil {
+			updatedAt = parsed.Unix()
 		}
 		out[m.ID] = &deployment{
-			ID:         ep.Metadata.ID,
-			Name:       ep.Metadata.Name,
+			ID:         endpoint.Metadata.ID,
+			Name:       endpoint.Metadata.Name,
 			Status:     normalized,
-			FailReason: ep.failReason(),
+			FailReason: endpoint.failReason(),
 			UpdatedAt:  updatedAt,
 			Endpoint:   endpointURL,
-			GPU:        ep.gpuConfig(),
+			GPU:        endpoint.gpuConfig(),
 		}
 	}
 	return out, nil
@@ -678,35 +570,34 @@ func (p *nebiusProvider) status(callbackID string, models []*Model) (map[string]
 func joinShellArgs(args []string) string {
 	quoted := make([]string, len(args))
 	for i, arg := range args {
-		quoted[i] = shellQuoteArg(arg)
+		if arg == "" {
+			quoted[i] = "''"
+			continue
+		}
+		safe := true
+		for j := 0; j < len(arg); j++ {
+			char := arg[j]
+			if !((char >= 'a' && char <= 'z') || (char >= 'A' && char <= 'Z') || (char >= '0' && char <= '9') ||
+				char == '_' || char == '-' || char == '.' || char == '/' || char == ':' || char == '=' || char == ',' || char == '+' || char == '@') {
+				safe = false
+				break
+			}
+		}
+		if safe {
+			quoted[i] = arg
+		} else {
+			quoted[i] = "'" + strings.ReplaceAll(arg, "'", `'\''`) + "'"
+		}
 	}
 	return strings.Join(quoted, " ")
 }
 
-func shellQuoteArg(s string) string {
-	if s == "" {
-		return "''"
-	}
-	safe := true
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-			c == '_' || c == '-' || c == '.' || c == '/' || c == ':' || c == '=' || c == ',' || c == '+' || c == '@') {
-			safe = false
-			break
-		}
-	}
-	if safe {
-		return s
-	}
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
-}
-
-func (p *nebiusProvider) create(callbackID string, m *Model, gpu string) (*deployment, error) {
-	projectID, err := p.requireConfig()
+func (p *nebiusProvider) create(_ string, m *Model, gpu string) (*deployment, error) {
+	projectID, err := p.requireProjectID()
 	if err != nil {
 		return nil, err
 	}
+
 	gpuRest, gpuCount, err := parseGPU(gpu)
 	if err != nil {
 		return nil, err
@@ -716,32 +607,22 @@ func (p *nebiusProvider) create(callbackID string, m *Model, gpu string) (*deplo
 		return nil, fmt.Errorf("invalid Nebius gpu %q (expected <count>x<platform>/<preset>)", gpu)
 	}
 
-	name := m.DeployName
-	if name == "" {
-		name = deploymentName(m.ID, time.Now())
+	cacheDir := ""
+	if m.Volume != "" {
+		cacheDir = nebiusCacheDir
 	}
+	// Nebius enforces Bearer auth at the managed proxy via authToken, so leave --api-key off args.
+	runtime := buildRuntime(m, gpuCount, cacheDir, "")
 
-	rt := buildRuntime(m, gpuCount, nebiusCacheDir)
-	envKeys := make([]string, 0, len(rt.Env))
-	for k := range rt.Env {
-		envKeys = append(envKeys, k)
-	}
-	sort.Strings(envKeys)
-	envVars := make([]map[string]string, 0, len(envKeys))
-	for _, k := range envKeys {
-		envVars = append(envVars, map[string]string{"name": k, "value": rt.Env[k]})
-	}
-
-	shmBytes := nebiusSingleGPUShm
+	sharedMemoryBytes := nebiusSingleGPUSharedMemoryBytes
 	if gpuCount > 1 {
-		shmBytes = nebiusMultiGPUShm
+		sharedMemoryBytes = nebiusMultiGPUSharedMemoryBytes
 	}
 
 	spec := map[string]any{
-		"image":                rt.Image,
-		"containerCommand":     joinShellArgs(rt.Entrypoint),
-		"args":                 joinShellArgs(rt.Args),
-		"environmentVariables": envVars,
+		"image":            runtime.Image,
+		"containerCommand": joinShellArgs(runtime.Entrypoint),
+		"args":             joinShellArgs(runtime.Args),
 		"ports": []map[string]any{
 			{"containerPort": runtimePort, "protocol": "HTTP"},
 		},
@@ -751,10 +632,17 @@ func (p *nebiusProvider) create(callbackID string, m *Model, gpu string) (*deplo
 			"type":      "NETWORK_SSD",
 			"sizeBytes": strconv.FormatInt(int64(m.DiskGB)<<30, 10),
 		},
-		"shmSizeBytes": strconv.FormatInt(shmBytes, 10),
+		"shmSizeBytes": strconv.FormatInt(sharedMemoryBytes, 10),
 		"preemptible":  false,
 		"pricingModel": map[string]any{"onDemand": map[string]any{}},
 		"publicIp":     false,
+	}
+	if len(runtime.Env) > 0 {
+		environmentVariables := make([]map[string]string, 0, len(runtime.Env))
+		for _, key := range slices.Sorted(maps.Keys(runtime.Env)) {
+			environmentVariables = append(environmentVariables, map[string]string{"name": key, "value": runtime.Env[key]})
+		}
+		spec["environmentVariables"] = environmentVariables
 	}
 	if m.EndpointKey != "" {
 		spec["authToken"] = m.EndpointKey
@@ -772,100 +660,109 @@ func (p *nebiusProvider) create(callbackID string, m *Model, gpu string) (*deplo
 	payload := map[string]any{
 		"metadata": map[string]any{
 			"parentId": projectID,
-			"name":     name,
+			"name":     m.DeployName,
 			"labels":   map[string]string{"managed-by": pluginID},
 		},
 		"spec": spec,
 	}
-	body, err := json.Marshal(payload)
-	if err != nil {
-		return nil, err
-	}
 
-	resp, err := p.doAPI(callbackID, "POST", "/ai/v1/endpoints", body)
-	if err != nil {
+	var operation nebiusOperation
+	if err := p.doJSON("POST", "/ai/v1/endpoints", payload, &operation); err != nil {
+		var httpErr *providerHTTPError
+		if errors.As(err, &httpErr) && (httpErr.status < 400 || httpErr.status >= 500) {
+			return nil, errors.New(err.Error())
+		}
 		return nil, err
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, nebiusAPIError(resp.StatusCode, resp.Body)
+	if operation.Status != nil && operation.Status.Code != 0 {
+		return nil, errors.New(nebiusOperationError(operation.Status).Error())
 	}
-	op, err := decodeNebiusOperation(resp.StatusCode, resp.Body)
-	if err != nil {
-		return nil, err
-	}
-	if op.ResourceID == "" {
+	if operation.ResourceID == "" {
 		return nil, errors.New("decode Nebius create endpoint operation: missing resourceId")
 	}
-	p.ready.drop(op.ResourceID)
+
+	p.ready.drop(operation.ResourceID)
 	return &deployment{
-		ID:     op.ResourceID,
-		Name:   name,
+		ID:     operation.ResourceID,
+		Name:   m.DeployName,
 		Status: "deploying",
 		GPU:    gpu,
 	}, nil
 }
 
-func (p *nebiusProvider) start(callbackID string, _ *Model, dep *deployment) error {
-	return p.endpointAction(callbackID, dep.ID, "start")
-}
-
-func (p *nebiusProvider) stop(callbackID string, _ *Model, dep *deployment) error {
-	return p.endpointAction(callbackID, dep.ID, "stop")
-}
-
-func (p *nebiusProvider) endpointAction(callbackID, endpointID, action string) error {
-	if _, err := p.requireConfig(); err != nil {
-		return err
+func (p *nebiusProvider) endpointAction(endpointID, action string) error {
+	if providerCredential(providerNebius) == "" {
+		return missingCredentialError(p)
 	}
 	p.ready.drop(endpointID)
-	body, _ := json.Marshal(map[string]string{"id": endpointID})
-	resp, err := p.doAPI(callbackID, "POST", "/ai/v1/endpoints/"+action, body)
+
+	var operation nebiusOperation
+	err := p.doJSON("POST", "/ai/v1/endpoints/"+action, map[string]string{"id": endpointID}, &operation)
 	if err != nil {
+		if action != "start" {
+			return err
+		}
+		var httpErr *providerHTTPError
+		if !errors.As(err, &httpErr) {
+			return &startDispositionError{err: err, target: errKeepDeployment}
+		}
+		if httpErr.status == http.StatusConflict || httpErr.status == http.StatusTooManyRequests || httpErr.status >= http.StatusInternalServerError {
+			return &startDispositionError{err: err, target: errKeepDeployment}
+		}
+		var rpcStatus nebiusRPCStatus
+		if json.Unmarshal(httpErr.body, &rpcStatus) == nil && isNebiusKeepStartStatus(&rpcStatus) {
+			return &startDispositionError{err: err, target: errKeepDeployment}
+		}
 		return err
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nebiusAPIError(resp.StatusCode, resp.Body)
+	if operation.Status != nil && operation.Status.Code != 0 {
+		operationErr := nebiusOperationError(operation.Status)
+		if action == "start" && isNebiusKeepStartStatus(operation.Status) {
+			return &startDispositionError{err: operationErr, target: errKeepDeployment}
+		}
+		return operationErr
 	}
-	_, err = decodeNebiusOperation(resp.StatusCode, resp.Body)
-	return err
+	return nil
 }
 
-func (p *nebiusProvider) remove(callbackID string, _ *Model, deployID string) error {
-	if _, err := p.requireConfig(); err != nil {
-		return err
+func (p *nebiusProvider) start(_ string, _ *Model, dep *deployment) error {
+	return p.endpointAction(dep.ID, "start")
+}
+
+func (p *nebiusProvider) stop(_ string, _ *Model, dep *deployment) error {
+	return p.endpointAction(dep.ID, "stop")
+}
+
+func (p *nebiusProvider) remove(_ string, _ *Model, deployID string) error {
+	if providerCredential(providerNebius) == "" {
+		return missingCredentialError(p)
 	}
 	p.ready.drop(deployID)
-	resp, err := p.doAPI(callbackID, "DELETE", "/ai/v1/endpoints/"+url.PathEscape(deployID), nil)
+
+	var operation nebiusOperation
+	err := p.doJSON("DELETE", "/ai/v1/endpoints/"+url.PathEscape(deployID), nil, &operation)
+	if isHTTPStatus(err, http.StatusNotFound) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
-	if resp.StatusCode == http.StatusNotFound {
-		return nil
+	if operation.Status != nil && operation.Status.Code != 0 {
+		return nebiusOperationError(operation.Status)
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nebiusAPIError(resp.StatusCode, resp.Body)
-	}
-	_, err = decodeNebiusOperation(resp.StatusCode, resp.Body)
-	return err
+	return nil
 }
 
-func (p *nebiusProvider) projectInfo(callbackID, projectID string) (tenantID, region string, err error) {
+func (p *nebiusProvider) projectInfo(projectID string) (tenantID, region string, err error) {
 	p.gpuMu.Lock()
-	if p.projID == projectID && p.projTenantID != "" {
-		tenantID, region = p.projTenantID, p.projRegion
+	if p.projectID == projectID && p.projectTenantID != "" {
+		tenantID, region = p.projectTenantID, p.projectRegion
 		p.gpuMu.Unlock()
 		return tenantID, region, nil
 	}
 	p.gpuMu.Unlock()
 
-	resp, err := p.doAPI(callbackID, "GET", "/iam/v2/projects/"+url.PathEscape(projectID), nil)
-	if err != nil {
-		return "", "", err
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", "", nebiusAPIError(resp.StatusCode, resp.Body)
-	}
-	var proj struct {
+	var project struct {
 		Metadata struct {
 			ParentID string `json:"parentId"`
 		} `json:"metadata"`
@@ -873,32 +770,40 @@ func (p *nebiusProvider) projectInfo(callbackID, projectID string) (tenantID, re
 			Region string `json:"region"`
 		} `json:"spec"`
 	}
-	if err := json.Unmarshal(resp.Body, &proj); err != nil {
-		return "", "", fmt.Errorf("decode Nebius project: %w", err)
+	if err := p.doJSON("GET", "/iam/v2/projects/"+url.PathEscape(projectID), nil, &project); err != nil {
+		return "", "", err
 	}
-	if proj.Metadata.ParentID == "" {
+	if project.Metadata.ParentID == "" {
 		return "", "", fmt.Errorf("Nebius project %q missing tenant parentId", projectID)
 	}
 
 	p.gpuMu.Lock()
-	p.projID = projectID
-	p.projTenantID = proj.Metadata.ParentID
-	p.projRegion = proj.Spec.Region
+	if p.projectID != projectID {
+		p.gpuCache = nil
+		p.gpuCacheTime = time.Time{}
+	}
+	p.projectID = projectID
+	p.projectTenantID = project.Metadata.ParentID
+	p.projectRegion = project.Spec.Region
 	p.gpuMu.Unlock()
-	return proj.Metadata.ParentID, proj.Spec.Region, nil
+	return project.Metadata.ParentID, project.Spec.Region, nil
 }
 
 type nebiusAvailability struct {
-	AvailabilityLevel string    `json:"availabilityLevel"`
-	Available         flexInt64 `json:"available"`
-	DataState         string    `json:"dataState"`
+	AvailabilityLevel string      `json:"availabilityLevel"`
+	Available         json.Number `json:"available"`
+	DataState         string      `json:"dataState"`
 }
 
-func (a *nebiusAvailability) isAvailable() bool {
-	if a == nil || a.DataState != "DATA_STATE_FRESH" || a.Available < 1 {
+func (availability *nebiusAvailability) isAvailable() bool {
+	if availability == nil || availability.DataState != "DATA_STATE_FRESH" {
 		return false
 	}
-	switch a.AvailabilityLevel {
+	count, err := availability.Available.Int64()
+	if err != nil || count < 1 {
+		return false
+	}
+	switch availability.AvailabilityLevel {
 	case "AVAILABILITY_LEVEL_HIGH", "AVAILABILITY_LEVEL_MEDIUM", "AVAILABILITY_LEVEL_LOW":
 		return true
 	default:
@@ -906,27 +811,14 @@ func (a *nebiusAvailability) isAvailable() bool {
 	}
 }
 
-func nebiusGPULabel(platform, preset string, gpuCount int, disambiguate bool) string {
-	base := nebiusPlatformLabel[platform]
-	if base == "" {
-		base = strings.TrimPrefix(platform, "gpu-")
-	}
-	label := fmt.Sprintf("%dx %s", gpuCount, base)
-	if disambiguate {
-		suffix := strings.TrimPrefix(preset, fmt.Sprintf("%dgpu-", gpuCount))
-		label += " (" + suffix + ")"
-	}
-	return label
-}
-
-func (p *nebiusProvider) gpus(callbackID string, _ *Model, fresh bool) ([]gpuOption, error) {
-	projectID, err := p.requireConfig()
+func (p *nebiusProvider) gpus(_ string, _ *Model, fresh bool) ([]gpuOption, error) {
+	projectID, err := p.requireProjectID()
 	if err != nil {
 		return nil, err
 	}
 	if !fresh {
 		p.gpuMu.Lock()
-		if p.gpuCacheProj == projectID && time.Since(p.gpuCacheTime) < gpuCacheTTL && p.gpuCache != nil {
+		if p.projectID == projectID && time.Since(p.gpuCacheTime) < gpuCacheTTL && p.gpuCache != nil {
 			cached := p.gpuCache
 			p.gpuMu.Unlock()
 			return cached, nil
@@ -934,18 +826,18 @@ func (p *nebiusProvider) gpus(callbackID string, _ *Model, fresh bool) ([]gpuOpt
 		p.gpuMu.Unlock()
 	}
 
-	tenantID, region, err := p.projectInfo(callbackID, projectID)
+	tenantID, region, err := p.projectInfo(projectID)
 	if err != nil {
 		return nil, err
 	}
 
 	type catalogEntry struct {
-		platform string
-		preset   string
-		gpuCount int
-		memoryGB int
-		usdHour  float64
-		avail    bool
+		platform   string
+		preset     string
+		gpuCount   int
+		memoryGB   int
+		usdPerHour float64
+		available  bool
 	}
 	entries := map[string]*catalogEntry{}
 	var pageToken string
@@ -957,13 +849,7 @@ func (p *nebiusProvider) gpus(callbackID string, _ *Model, fresh bool) ([]gpuOpt
 		if pageToken != "" {
 			query.Set("pageToken", pageToken)
 		}
-		resp, err := p.doAPI(callbackID, "GET", "/capacity/v1/resource-advice?"+query.Encode(), nil)
-		if err != nil {
-			return nil, err
-		}
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return nil, nebiusAPIError(resp.StatusCode, resp.Body)
-		}
+
 		var page struct {
 			Items []struct {
 				Spec struct {
@@ -985,40 +871,41 @@ func (p *nebiusProvider) gpus(callbackID string, _ *Model, fresh bool) ([]gpuOpt
 			} `json:"items"`
 			NextPageToken string `json:"nextPageToken"`
 		}
-		if err := json.Unmarshal(resp.Body, &page); err != nil {
-			return nil, fmt.Errorf("decode Nebius resource advice: %w", err)
+		if err := p.doJSON("GET", "/capacity/v1/resource-advice?"+query.Encode(), nil, &page); err != nil {
+			return nil, err
 		}
 
 		for _, item := range page.Items {
 			if region != "" && item.Spec.Region != region {
 				continue
 			}
-			ci := item.Spec.ComputeInstance
-			if ci == nil || ci.Preset == nil || ci.Platform == "" || ci.Preset.Name == "" || ci.Preset.Resources.GPUCount <= 0 {
+			instance := item.Spec.ComputeInstance
+			if instance == nil || instance.Preset == nil || instance.Platform == "" || instance.Preset.Name == "" || instance.Preset.Resources.GPUCount <= 0 {
 				continue
 			}
-			gpuCount := ci.Preset.Resources.GPUCount
-			name := fmt.Sprintf("%dx%s/%s", gpuCount, ci.Platform, ci.Preset.Name)
-			avail := item.Status.OnDemand.isAvailable()
-			memGB := gpuCount * ci.GPUMemoryGigabytes
+
+			gpuCount := instance.Preset.Resources.GPUCount
+			name := fmt.Sprintf("%dx%s/%s", gpuCount, instance.Platform, instance.Preset.Name)
+			available := item.Status.OnDemand.isAvailable()
+			memoryGB := gpuCount * instance.GPUMemoryGigabytes
 
 			if existing, ok := entries[name]; ok {
-				if avail {
-					existing.avail = true
+				if available {
+					existing.available = true
 				}
-				if existing.memoryGB == 0 && memGB > 0 {
-					existing.memoryGB = memGB
+				if existing.memoryGB == 0 && memoryGB > 0 {
+					existing.memoryGB = memoryGB
 				}
 				continue
 			}
-			usd := math.Round(nebiusGPUPricePerHour[ci.Platform]*float64(gpuCount)*100) / 100
+			usdPerHour := math.Round(nebiusPlatforms[instance.Platform].usdPerHour*float64(gpuCount)*100) / 100
 			entries[name] = &catalogEntry{
-				platform: ci.Platform,
-				preset:   ci.Preset.Name,
-				gpuCount: gpuCount,
-				memoryGB: memGB,
-				usdHour:  usd,
-				avail:    avail,
+				platform:   instance.Platform,
+				preset:     instance.Preset.Name,
+				gpuCount:   gpuCount,
+				memoryGB:   memoryGB,
+				usdPerHour: usdPerHour,
+				available:  available,
 			}
 		}
 
@@ -1028,34 +915,45 @@ func (p *nebiusProvider) gpus(callbackID string, _ *Model, fresh bool) ([]gpuOpt
 		pageToken = page.NextPageToken
 	}
 
-	groupCounts := map[string]int{}
-	for _, e := range entries {
-		groupKey := fmt.Sprintf("%s:%d", e.platform, e.gpuCount)
-		groupCounts[groupKey]++
+	type platformGroupKey struct {
+		platform string
+		gpuCount int
+	}
+	groupCounts := map[platformGroupKey]int{}
+	for _, entry := range entries {
+		groupCounts[platformGroupKey{entry.platform, entry.gpuCount}]++
 	}
 
 	out := make([]gpuOption, 0, len(entries))
-	for name, e := range entries {
-		groupKey := fmt.Sprintf("%s:%d", e.platform, e.gpuCount)
+	for name, entry := range entries {
+		base := nebiusPlatforms[entry.platform].label
+		if base == "" {
+			base = strings.TrimPrefix(entry.platform, "gpu-")
+		}
+		label := fmt.Sprintf("%dx %s", entry.gpuCount, base)
+		if groupCounts[platformGroupKey{entry.platform, entry.gpuCount}] > 1 {
+			suffix := strings.TrimPrefix(entry.preset, fmt.Sprintf("%dgpu-", entry.gpuCount))
+			label += " (" + suffix + ")"
+		}
 		out = append(out, gpuOption{
 			Name:       name,
-			Label:      nebiusGPULabel(e.platform, e.preset, e.gpuCount, groupCounts[groupKey] > 1),
-			MemoryGB:   e.memoryGB,
-			USDPerHour: e.usdHour,
-			Available:  e.avail,
+			Label:      label,
+			MemoryGB:   entry.memoryGB,
+			USDPerHour: entry.usdPerHour,
+			Available:  entry.available,
 		})
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].USDPerHour != out[j].USDPerHour {
-			return out[i].USDPerHour < out[j].USDPerHour
+
+	slices.SortFunc(out, func(a, b gpuOption) int {
+		if priceOrder := compareGPUPrice(a.USDPerHour, b.USDPerHour); priceOrder != 0 {
+			return priceOrder
 		}
-		return out[i].Name < out[j].Name
+		return cmp.Compare(a.Name, b.Name)
 	})
 
 	p.gpuMu.Lock()
 	p.gpuCache = out
 	p.gpuCacheTime = time.Now()
-	p.gpuCacheProj = projectID
 	p.gpuMu.Unlock()
 	return out, nil
 }

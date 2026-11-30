@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -11,22 +12,25 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
 func newTestRunPodProvider(t *testing.T, handler http.HandlerFunc) (*runPodProvider, *httptest.Server) {
 	t.Helper()
-	origDir, origCreds := snapshotCredentials()
-	t.Cleanup(func() { restoreCredentials(origDir, origCreds) })
+	origDir, origCredentials := snapshotCredentials()
+	t.Cleanup(func() { restoreCredentials(origDir, origCredentials) })
 	restoreCredentials(t.TempDir(), map[string]string{providerRunPod: "rp-test-key"})
 
-	srv := httptest.NewServer(handler)
-	t.Cleanup(srv.Close)
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
 	p := &runPodProvider{
-		baseURL:      srv.URL,
-		proxyPattern: srv.URL + "/proxy/%s/%d",
+		baseURL:      server.URL,
+		proxyPattern: server.URL + "/proxy/%s/%d",
 		do:           testHTTPDo,
 	}
-	return p, srv
+	return p, server
 }
 
 func TestRunPodNoHTTPWithoutCredential(t *testing.T) {
@@ -71,18 +75,18 @@ func TestRunPodCreate(t *testing.T) {
 	allowedMountKeys := map[string]bool{"persistent": true, "network": true}
 
 	cases := []struct {
-		name           string
-		model          *Model
-		gpu            string
-		wantImage      string
-		wantEntrypoint []string
-		wantCmdPrefix  []string
-		wantDisk       int
-		wantCacheDir   string
-		wantDCs        []string
-		wantPersistGB  int
-		wantVolumeID   string
-		wantVolLookups int
+		name              string
+		model             *Model
+		gpu               string
+		wantImage         string
+		wantEntrypoint    []string
+		wantCmdPrefix     []string
+		wantDisk          int
+		wantCacheDir      string
+		wantDataCenters   []string
+		wantPersistentGB  int
+		wantVolumeID      string
+		wantVolumeLookups int
 	}{
 		{
 			name: "persistent disk with vllm",
@@ -97,13 +101,13 @@ func TestRunPodCreate(t *testing.T) {
 				EndpointKey: "ep-secret-vllm",
 				ExtraArgs:   []string{"--tokenizer-mode", "auto"},
 			},
-			gpu:            "2xNVIDIA B200",
-			wantImage:      defaultVLLMImage,
-			wantEntrypoint: []string{"vllm", "serve"},
-			wantCmdPrefix:  []string{"Owner/Model", "--tensor-parallel-size", "2"},
-			wantDisk:       runPodContainerDiskGB,
-			wantCacheDir:   "/workspace/.cache/huggingface",
-			wantPersistGB:  300,
+			gpu:              "2xNVIDIA B200",
+			wantImage:        defaultVLLMImage,
+			wantEntrypoint:   []string{"vllm", "serve"},
+			wantCmdPrefix:    []string{"Owner/Model", "--tensor-parallel-size", "2"},
+			wantDisk:         runPodContainerDiskGB,
+			wantCacheDir:     "/workspace/.cache/huggingface",
+			wantPersistentGB: 300,
 		},
 		{
 			name: "persistent disk clamps below RunPod 10 GB minimum",
@@ -117,13 +121,13 @@ func TestRunPodCreate(t *testing.T) {
 				DeployName:  "tiny-abc",
 				EndpointKey: "ep-secret-tiny",
 			},
-			gpu:            "1xNVIDIA B300 SXM6 AC",
-			wantImage:      defaultVLLMImage,
-			wantEntrypoint: []string{"vllm", "serve"},
-			wantCmdPrefix:  []string{"Owner/Tiny", "--tensor-parallel-size", "1"},
-			wantDisk:       runPodContainerDiskGB,
-			wantCacheDir:   "/workspace/.cache/huggingface",
-			wantPersistGB:  10,
+			gpu:              "1xNVIDIA B300 SXM6 AC",
+			wantImage:        defaultVLLMImage,
+			wantEntrypoint:   []string{"vllm", "serve"},
+			wantCmdPrefix:    []string{"Owner/Tiny", "--tensor-parallel-size", "1"},
+			wantDisk:         runPodContainerDiskGB,
+			wantCacheDir:     "/workspace/.cache/huggingface",
+			wantPersistentGB: 10,
 		},
 		{
 			name: "network volume with sglang",
@@ -139,30 +143,30 @@ func TestRunPodCreate(t *testing.T) {
 				EndpointKey: "ep-secret-sglang",
 				ExtraArgs:   []string{"--disable-cuda-graph"},
 			},
-			gpu:            "1xNVIDIA B300 SXM6 AC",
-			wantImage:      defaultSGLangImage,
-			wantEntrypoint: []string{"python3", "-m", "sglang.launch_server"},
-			wantCmdPrefix:  []string{"--model-path", "Pandoks/RED-SNOW-5.3-Flash-NVFP4-noloop", "--tp-size", "1"},
-			wantDisk:       80,
-			wantCacheDir:   "/runpod-volume/.cache/huggingface",
-			wantDCs:        []string{"EU-NL-1"},
-			wantVolumeID:   "vol-eu1",
-			wantVolLookups: 1,
+			gpu:               "1xNVIDIA B300 SXM6 AC",
+			wantImage:         defaultSGLangImage,
+			wantEntrypoint:    []string{"python3", "-m", "sglang.launch_server"},
+			wantCmdPrefix:     []string{"--model-path", "Pandoks/RED-SNOW-5.3-Flash-NVFP4-noloop", "--tp-size", "1"},
+			wantDisk:          80,
+			wantCacheDir:      "/runpod-volume/.cache/huggingface",
+			wantDataCenters:   []string{"EU-NL-1"},
+			wantVolumeID:      "vol-eu1",
+			wantVolumeLookups: 1,
 		},
 	}
 
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
 			var (
-				mu         sync.Mutex
-				volLookups int
-				gotMethod  string
-				gotPath    string
-				gotAuth    string
-				gotCT      string
-				gotBody    map[string]any
+				mu             sync.Mutex
+				volumeLookups  int
+				gotMethod      string
+				gotPath        string
+				gotAuth        string
+				gotContentType string
+				gotBody        map[string]any
 			)
-			p, srv := newTestRunPodProvider(t, func(w http.ResponseWriter, r *http.Request) {
+			p, server := newTestRunPodProvider(t, func(w http.ResponseWriter, r *http.Request) {
 				if r.Header.Get("Authorization") != "Bearer rp-test-key" {
 					w.WriteHeader(http.StatusUnauthorized)
 					return
@@ -170,7 +174,7 @@ func TestRunPodCreate(t *testing.T) {
 				switch {
 				case r.Method == "GET" && r.URL.Path == "/network-volumes/vol-eu1":
 					mu.Lock()
-					volLookups++
+					volumeLookups++
 					mu.Unlock()
 					_ = json.NewEncoder(w).Encode(map[string]any{
 						"id":         "vol-eu1",
@@ -186,7 +190,7 @@ func TestRunPodCreate(t *testing.T) {
 					}
 					mu.Lock()
 					gotMethod, gotPath = r.Method, r.URL.Path
-					gotAuth, gotCT = r.Header.Get("Authorization"), r.Header.Get("Content-Type")
+					gotAuth, gotContentType = r.Header.Get("Authorization"), r.Header.Get("Content-Type")
 					gotBody = body
 					mu.Unlock()
 
@@ -206,15 +210,15 @@ func TestRunPodCreate(t *testing.T) {
 				}
 			})
 
-			dep, err := p.create("", tc.model, tc.gpu)
+			dep, err := p.create("", testCase.model, testCase.gpu)
 			if err != nil {
 				t.Fatalf("create: %v", err)
 			}
-			if gotMethod != "POST" || gotPath != "/pods" || gotAuth != "Bearer rp-test-key" || gotCT != "application/json" {
-				t.Fatalf("request=(%s %s auth=%q ct=%q)", gotMethod, gotPath, gotAuth, gotCT)
+			if gotMethod != "POST" || gotPath != "/pods" || gotAuth != "Bearer rp-test-key" || gotContentType != "application/json" {
+				t.Fatalf("request=(%s %s auth=%q content-type=%q)", gotMethod, gotPath, gotAuth, gotContentType)
 			}
-			if volLookups != tc.wantVolLookups {
-				t.Errorf("volLookups=%d want %d", volLookups, tc.wantVolLookups)
+			if volumeLookups != testCase.wantVolumeLookups {
+				t.Errorf("volumeLookups=%d want %d", volumeLookups, testCase.wantVolumeLookups)
 			}
 
 			for k := range gotBody {
@@ -226,30 +230,30 @@ func TestRunPodCreate(t *testing.T) {
 				t.Error("create must not send raw args alongside entrypoint/cmd")
 			}
 
-			if gotBody["name"] != tc.model.DeployName || gotBody["image"] != tc.wantImage || gotBody["cloud"] != "SECURE" {
+			if gotBody["name"] != testCase.model.DeployName || gotBody["image"] != testCase.wantImage || gotBody["cloud"] != "SECURE" {
 				t.Errorf("core fields wrong: name=%v image=%v cloud=%v", gotBody["name"], gotBody["image"], gotBody["cloud"])
 			}
-			if int(gotBody["disk"].(float64)) != tc.wantDisk {
-				t.Errorf("disk=%v want %d", gotBody["disk"], tc.wantDisk)
+			if int(gotBody["disk"].(float64)) != testCase.wantDisk {
+				t.Errorf("disk=%v want %d", gotBody["disk"], testCase.wantDisk)
 			}
 			if ports := toStrings(gotBody["ports"]); !slices.Equal(ports, []string{"8000/http"}) {
 				t.Errorf("ports=%v want [8000/http]", ports)
 			}
 
-			if ep := toStrings(gotBody["entrypoint"]); !slices.Equal(ep, tc.wantEntrypoint) {
-				t.Errorf("entrypoint=%v want %v", ep, tc.wantEntrypoint)
+			if entrypoint := toStrings(gotBody["entrypoint"]); !slices.Equal(entrypoint, testCase.wantEntrypoint) {
+				t.Errorf("entrypoint=%v want %v", entrypoint, testCase.wantEntrypoint)
 			}
 			cmd := toStrings(gotBody["cmd"])
-			if len(cmd) < len(tc.wantCmdPrefix) || !slices.Equal(cmd[:len(tc.wantCmdPrefix)], tc.wantCmdPrefix) {
-				t.Errorf("cmd=%v want prefix %v", cmd, tc.wantCmdPrefix)
+			if len(cmd) < len(testCase.wantCmdPrefix) || !slices.Equal(cmd[:len(testCase.wantCmdPrefix)], testCase.wantCmdPrefix) {
+				t.Errorf("cmd=%v want prefix %v", cmd, testCase.wantCmdPrefix)
 			}
-			if !slices.Contains(cmd, "--api-key") || !slices.Contains(cmd, tc.model.EndpointKey) {
+			if !slices.Contains(cmd, "--api-key") || !slices.Contains(cmd, testCase.model.EndpointKey) {
 				t.Errorf("cmd missing endpoint api-key: %v", cmd)
 			}
 
 			env := gotBody["env"].(map[string]any)
-			if env["HF_HOME"] != tc.wantCacheDir {
-				t.Errorf("HF_HOME=%v want %q", env["HF_HOME"], tc.wantCacheDir)
+			if env["HF_HOME"] != testCase.wantCacheDir {
+				t.Errorf("HF_HOME=%v want %q", env["HF_HOME"], testCase.wantCacheDir)
 			}
 
 			gpuObj := gotBody["gpu"].(map[string]any)
@@ -258,7 +262,7 @@ func TestRunPodCreate(t *testing.T) {
 					t.Errorf("unexpected gpu key %q", k)
 				}
 			}
-			wantGPUID, wantCount, _ := parseGPU(tc.gpu)
+			wantGPUID, wantCount, _ := parseGPU(testCase.gpu)
 			if gpuObj["id"] != wantGPUID || int(gpuObj["count"].(float64)) != wantCount || gpuObj["minCudaVersion"] != "13.0" {
 				t.Errorf("gpu=%+v want id=%q count=%d minCudaVersion=13.0", gpuObj, wantGPUID, wantCount)
 			}
@@ -269,37 +273,37 @@ func TestRunPodCreate(t *testing.T) {
 					t.Errorf("unexpected mounts key %q", k)
 				}
 			}
-			if tc.wantVolumeID != "" {
-				if _, hasPersist := mounts["persistent"]; hasPersist {
+			if testCase.wantVolumeID != "" {
+				if _, hasPersistent := mounts["persistent"]; hasPersistent {
 					t.Error("network volume pod must not set mounts.persistent")
 				}
-				net := mounts["network"].([]any)
-				if len(net) != 1 {
-					t.Fatalf("mounts.network=%v want 1 entry", net)
+				network := mounts["network"].([]any)
+				if len(network) != 1 {
+					t.Fatalf("mounts.network=%v want 1 entry", network)
 				}
-				m0 := net[0].(map[string]any)
-				if m0["volumeId"] != tc.wantVolumeID || m0["path"] != "/runpod-volume" || len(m0) != 2 {
-					t.Errorf("network mount=%+v", m0)
+				mount := network[0].(map[string]any)
+				if mount["volumeId"] != testCase.wantVolumeID || mount["path"] != "/runpod-volume" || len(mount) != 2 {
+					t.Errorf("network mount=%+v", mount)
 				}
-				if dcs := toStrings(gotBody["dataCenterIds"]); !slices.Equal(dcs, tc.wantDCs) {
-					t.Errorf("dataCenterIds=%v want %v", dcs, tc.wantDCs)
+				if dataCenters := toStrings(gotBody["dataCenterIds"]); !slices.Equal(dataCenters, testCase.wantDataCenters) {
+					t.Errorf("dataCenterIds=%v want %v", dataCenters, testCase.wantDataCenters)
 				}
 			} else {
-				if _, hasNet := mounts["network"]; hasNet {
+				if _, hasNetwork := mounts["network"]; hasNetwork {
 					t.Error("persistent pod must not set mounts.network")
 				}
-				if _, hasDC := gotBody["dataCenterIds"]; hasDC {
+				if _, hasDataCenter := gotBody["dataCenterIds"]; hasDataCenter {
 					t.Error("persistent pod must not pin dataCenterIds")
 				}
-				pers := mounts["persistent"].(map[string]any)
-				if int(pers["size"].(float64)) != tc.wantPersistGB || pers["path"] != "/workspace" || len(pers) != 2 {
-					t.Errorf("persistent mount=%+v want size=%d path=/workspace", pers, tc.wantPersistGB)
+				persistent := mounts["persistent"].(map[string]any)
+				if int(persistent["size"].(float64)) != testCase.wantPersistentGB || persistent["path"] != "/workspace" || len(persistent) != 2 {
+					t.Errorf("persistent mount=%+v want size=%d path=/workspace", persistent, testCase.wantPersistentGB)
 				}
 			}
 
-			wantEndpoint := srv.URL + "/proxy/pod-created-1/8000"
-			if dep.ID != "pod-created-1" || dep.Name != tc.model.DeployName || dep.Status != "deploying" || dep.Endpoint != wantEndpoint || dep.GPU != tc.gpu {
-				t.Errorf("dep=%+v want id=pod-created-1 status=deploying endpoint=%q gpu=%q", dep, wantEndpoint, tc.gpu)
+			wantEndpoint := server.URL + "/proxy/pod-created-1/8000"
+			if dep.ID != "pod-created-1" || dep.Name != testCase.model.DeployName || dep.Status != "deploying" || dep.Endpoint != wantEndpoint || dep.GPU != testCase.gpu {
+				t.Errorf("dep=%+v want id=pod-created-1 status=deploying endpoint=%q gpu=%q", dep, wantEndpoint, testCase.gpu)
 			}
 		})
 	}
@@ -316,7 +320,7 @@ func TestRunPodStatus(t *testing.T) {
 			listHits    int
 			lastAuthKey string
 		)
-		p, srv := newTestRunPodProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		p, server := newTestRunPodProvider(t, func(w http.ResponseWriter, r *http.Request) {
 			if strings.HasPrefix(r.URL.Path, "/proxy/") {
 				mu.Lock()
 				probeHits++
@@ -354,45 +358,50 @@ func TestRunPodStatus(t *testing.T) {
 			}
 		})
 
-		m := &Model{ID: "m1", DeployID: "pod-1", DeployName: "m1-abc", EndpointKey: "ep-tok-1"}
-		unprov := &Model{ID: "unprov"}
+		m := &Model{ID: "m1", DeployID: "pod-1", DeployName: "m1-abc", GPU: "1xNVIDIA B300 SXM6 AC", EndpointKey: "ep-tok-1"}
+		unprovisioned := &Model{ID: "unprovisioned"}
 
-		// Unprovisioned model makes zero HTTP calls.
-		deps, err := p.status("", []*Model{unprov})
-		if err != nil || len(deps) != 0 || listHits != 0 {
-			t.Fatalf("unprovisioned status=(%v,%v) listHits=%d", deps, err, listHits)
-		}
+		t.Run("unprovisioned model makes zero HTTP calls", func(t *testing.T) {
+			deps, err := p.status("", []*Model{unprovisioned})
+			if err != nil || len(deps) != 0 || listHits != 0 {
+				t.Fatalf("unprovisioned status=(%v,%v) listHits=%d", deps, err, listHits)
+			}
+		})
 
 		cases := []struct {
 			name        string
 			podStatus   string
 			httpCode    int
 			readyStatus int
+			dropCache   bool
 			wantStatus  string
 			wantNil     bool
 			wantFail    bool
 			wantProbed  bool
 		}{
-			{"provisioning", "PROVISIONING", http.StatusOK, http.StatusOK, "deploying", false, false, false},
-			{"starting", "STARTING", http.StatusOK, http.StatusOK, "deploying", false, false, false},
-			{"running not ready", "RUNNING", http.StatusOK, http.StatusBadGateway, "initializing", false, false, true},
-			{"running ready", "RUNNING", http.StatusOK, http.StatusOK, "running", false, false, true},
-			{"exited", "EXITED", http.StatusOK, http.StatusOK, "stopped", false, false, false},
-			{"running after exited re-probes", "RUNNING", http.StatusOK, http.StatusBadGateway, "initializing", false, false, true},
-			{"error", "ERROR", http.StatusOK, http.StatusOK, "failed", false, true, false},
-			{"terminated", "TERMINATED", http.StatusOK, http.StatusOK, "", true, false, false},
-			{"404 gone", "", http.StatusNotFound, http.StatusOK, "", true, false, false},
+			{"provisioning", "PROVISIONING", http.StatusOK, http.StatusOK, false, "deploying", false, false, false},
+			{"starting", "STARTING", http.StatusOK, http.StatusOK, false, "deploying", false, false, false},
+			{"running not ready", "RUNNING", http.StatusOK, http.StatusBadGateway, false, "initializing", false, false, true},
+			{"running ready", "RUNNING", http.StatusOK, http.StatusOK, true, "running", false, false, true},
+			{"exited", "EXITED", http.StatusOK, http.StatusOK, true, "stopped", false, false, false},
+			{"running after exited re-probes", "RUNNING", http.StatusOK, http.StatusBadGateway, false, "initializing", false, false, true},
+			{"error", "ERROR", http.StatusOK, http.StatusOK, false, "failed", false, true, false},
+			{"terminated", "TERMINATED", http.StatusOK, http.StatusOK, false, "", true, false, false},
+			{"404 gone", "", http.StatusNotFound, http.StatusOK, false, "", true, false, false},
 		}
 
-		for _, tc := range cases {
-			t.Run(tc.name, func(t *testing.T) {
+		for _, testCase := range cases {
+			t.Run(testCase.name, func(t *testing.T) {
+				if testCase.dropCache {
+					p.ready.drop("pod-1")
+				}
 				mu.Lock()
-				podCode = tc.httpCode
-				readyCode = tc.readyStatus
+				podCode = testCase.httpCode
+				readyCode = testCase.readyStatus
 				podResp = map[string]any{
 					"id":        "pod-1",
 					"name":      "m1-abc",
-					"status":    tc.podStatus,
+					"status":    testCase.podStatus,
 					"gpu":       map[string]any{"id": "NVIDIA B300 SXM6 AC", "count": 1},
 					"createdAt": "2026-11-30T10:00:00Z",
 					"startedAt": "2026-11-30T10:02:00Z",
@@ -405,59 +414,60 @@ func TestRunPodStatus(t *testing.T) {
 					t.Fatalf("status: %v", err)
 				}
 				dep := deps["m1"]
-				if tc.wantNil {
+				if testCase.wantNil {
 					if dep != nil {
 						t.Fatalf("got %+v want nil", dep)
 					}
 					return
 				}
 				if dep == nil {
-					t.Fatalf("got nil want status %q", tc.wantStatus)
+					t.Fatalf("got nil want status %q", testCase.wantStatus)
 				}
-				wantEndpoint := srv.URL + "/proxy/pod-1/8000"
-				if dep.Status != tc.wantStatus || dep.Endpoint != wantEndpoint || dep.GPU != "1xNVIDIA B300 SXM6 AC" {
-					t.Errorf("dep=%+v want status=%q endpoint=%q", dep, tc.wantStatus, wantEndpoint)
+				wantEndpoint := server.URL + "/proxy/pod-1/8000"
+				if dep.Status != testCase.wantStatus || dep.Endpoint != wantEndpoint || dep.GPU != "1xNVIDIA B300 SXM6 AC" {
+					t.Errorf("dep=%+v want status=%q endpoint=%q", dep, testCase.wantStatus, wantEndpoint)
 				}
-				if tc.wantFail && dep.FailReason == "" {
+				if testCase.wantFail && dep.FailReason == "" {
 					t.Error("ERROR pod must report non-empty FailReason")
 				}
-				if !tc.wantFail && dep.FailReason != "" {
+				if !testCase.wantFail && dep.FailReason != "" {
 					t.Errorf("unexpected FailReason=%q", dep.FailReason)
 				}
 				probed := probeHits > beforeProbes
-				if probed != tc.wantProbed {
-					t.Errorf("probed=%v want %v", probed, tc.wantProbed)
+				if probed != testCase.wantProbed {
+					t.Errorf("probed=%v want %v", probed, testCase.wantProbed)
 				}
-				if tc.wantProbed && lastAuthKey != "Bearer ep-tok-1" {
+				if testCase.wantProbed && lastAuthKey != "Bearer ep-tok-1" {
 					t.Errorf("probe auth=%q want Bearer ep-tok-1", lastAuthKey)
 				}
 			})
 		}
 
-		// Positive readiness result is cached across immediate status calls; 404 did not trigger listPods.
-		mu.Lock()
-		podCode = http.StatusOK
-		readyCode = http.StatusOK
-		podResp = map[string]any{"id": "pod-1", "name": "m1-abc", "status": "RUNNING"}
-		beforeProbes := probeHits
-		mu.Unlock()
-		if deps, err := p.status("", []*Model{m}); err != nil || deps["m1"] == nil || deps["m1"].Status != "running" {
-			t.Fatalf("first ready status=(%v,%v)", deps, err)
-		}
-		if deps, err := p.status("", []*Model{m}); err != nil || deps["m1"] == nil || deps["m1"].Status != "running" {
-			t.Fatalf("second ready status=(%v,%v)", deps, err)
-		}
-		if got := probeHits - beforeProbes; got != 1 {
-			t.Errorf("readiness probe hits=%d want 1 (cached)", got)
-		}
-		if listHits != 0 {
-			t.Errorf("listPods called %d times when DeployID was set", listHits)
-		}
+		t.Run("positive readiness cache skips re-probe and 404 skips listPods", func(t *testing.T) {
+			mu.Lock()
+			podCode = http.StatusOK
+			readyCode = http.StatusOK
+			podResp = map[string]any{"id": "pod-1", "name": "m1-abc", "status": "RUNNING"}
+			beforeProbes := probeHits
+			mu.Unlock()
+			if deps, err := p.status("", []*Model{m}); err != nil || deps["m1"] == nil || deps["m1"].Status != "running" {
+				t.Fatalf("first ready status=(%v,%v)", deps, err)
+			}
+			if deps, err := p.status("", []*Model{m}); err != nil || deps["m1"] == nil || deps["m1"].Status != "running" {
+				t.Fatalf("second ready status=(%v,%v)", deps, err)
+			}
+			if got := probeHits - beforeProbes; got != 1 {
+				t.Errorf("readiness probe hits=%d want 1 (cached)", got)
+			}
+			if listHits != 0 {
+				t.Errorf("listPods called %d times when DeployID was set", listHits)
+			}
+		})
 	})
 
 	t.Run("name fallback paginates and matches exact non-terminated name", func(t *testing.T) {
 		var cursors []string
-		p, srv := newTestRunPodProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		p, server := newTestRunPodProvider(t, func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/proxy/pod-p2/8000/v1/models" {
 				if r.Header.Get("Authorization") != "Bearer tok-p2" {
 					w.WriteHeader(http.StatusUnauthorized)
@@ -471,9 +481,9 @@ func TestRunPodStatus(t *testing.T) {
 				w.WriteHeader(http.StatusNotFound)
 				return
 			}
-			cur := r.URL.Query().Get("cursor")
-			cursors = append(cursors, cur)
-			if cur == "" {
+			cursor := r.URL.Query().Get("cursor")
+			cursors = append(cursors, cursor)
+			if cursor == "" {
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"pods": []map[string]any{
 						{"id": "pod-foreign", "name": "other/red-snow-xyz", "status": "RUNNING"},
@@ -483,7 +493,7 @@ func TestRunPodStatus(t *testing.T) {
 				})
 				return
 			}
-			if cur == "cur-2" {
+			if cursor == "cur-2" {
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"pods": []map[string]any{
 						{"id": "pod-p2", "name": "red-snow-xyz", "status": "RUNNING", "gpu": map[string]any{"id": "NVIDIA B200", "count": 2}},
@@ -506,7 +516,7 @@ func TestRunPodStatus(t *testing.T) {
 			t.Errorf("cursors=%v want [\"\" \"cur-2\"]", cursors)
 		}
 		dep := deps["red-snow"]
-		wantEndpoint := srv.URL + "/proxy/pod-p2/8000"
+		wantEndpoint := server.URL + "/proxy/pod-p2/8000"
 		if dep == nil || dep.ID != "pod-p2" || dep.Status != "running" || dep.Endpoint != wantEndpoint || dep.GPU != "2xNVIDIA B200" {
 			t.Fatalf("matched dep=%+v", dep)
 		}
@@ -555,16 +565,16 @@ func TestRunPodLifecycle(t *testing.T) {
 			t.Fatalf("stop volume: %v", err)
 		}
 
-		wantReqs := []string{"POST /pods/pod-persist/action", "DELETE /pods/pod-vol"}
-		if !slices.Equal(requests, wantReqs) {
-			t.Errorf("requests=%v want %v", requests, wantReqs)
+		wantRequests := []string{"POST /pods/pod-persist/action", "DELETE /pods/pod-vol"}
+		if !slices.Equal(requests, wantRequests) {
+			t.Errorf("requests=%v want %v", requests, wantRequests)
 		}
 		if len(actions) != 1 || actions[0]["action"] != "stop" || len(actions[0]) != 1 {
 			t.Errorf("stop action body=%+v want {action:stop}", actions)
 		}
 	})
 
-	t.Run("start wraps errReplace only on 400", func(t *testing.T) {
+	t.Run("start maps 400 to errReplace and 409/429/5xx to errKeepDeployment", func(t *testing.T) {
 		var (
 			mu         sync.Mutex
 			statusCode int
@@ -592,24 +602,25 @@ func TestRunPodLifecycle(t *testing.T) {
 			body        string
 			wantErr     bool
 			wantReplace bool
+			wantKeep    bool
 		}{
-			{"200 ok", http.StatusOK, `{"id":"pod-1","status":"STARTING"}`, false, false},
-			{"400 host GPUs taken", http.StatusBadRequest, `{"detail":"not enough free GPUs on host"}`, true, true},
-			{"401 unauthorized", http.StatusUnauthorized, `{"detail":"invalid token"}`, true, false},
-			{"402 insufficient balance", http.StatusPaymentRequired, `{"detail":"insufficient balance"}`, true, false},
-			{"409 quota conflict", http.StatusConflict, `{"code":"GPU_CONCURRENCY_EXCEEDED"}`, true, false},
-			{"429 rate limited", http.StatusTooManyRequests, `{"detail":"rate limit"}`, true, false},
-			{"500 server error", http.StatusInternalServerError, `{"detail":"internal error"}`, true, false},
-			{"503 unavailable", http.StatusServiceUnavailable, `{"detail":"unavailable"}`, true, false},
+			{"200 ok", http.StatusOK, `{"id":"pod-1","status":"STARTING"}`, false, false, false},
+			{"400 host GPUs taken", http.StatusBadRequest, `{"detail":"not enough free GPUs on host"}`, true, true, false},
+			{"401 unauthorized", http.StatusUnauthorized, `{"detail":"invalid token"}`, true, false, false},
+			{"402 insufficient balance", http.StatusPaymentRequired, `{"detail":"insufficient balance"}`, true, false, false},
+			{"409 quota conflict", http.StatusConflict, `{"code":"GPU_CONCURRENCY_EXCEEDED"}`, true, false, true},
+			{"429 rate limited", http.StatusTooManyRequests, `{"detail":"rate limit"}`, true, false, true},
+			{"500 server error", http.StatusInternalServerError, `{"detail":"internal error"}`, true, false, true},
+			{"503 unavailable", http.StatusServiceUnavailable, `{"detail":"unavailable"}`, true, false, true},
 		}
-		for _, tc := range cases {
-			t.Run(tc.name, func(t *testing.T) {
+		for _, testCase := range cases {
+			t.Run(testCase.name, func(t *testing.T) {
 				mu.Lock()
-				statusCode, respBody = tc.code, tc.body
+				statusCode, respBody = testCase.code, testCase.body
 				mu.Unlock()
 
 				err := p.start("", &Model{ID: "m1"}, &deployment{ID: "pod-1"})
-				if !tc.wantErr {
+				if !testCase.wantErr {
 					if err != nil {
 						t.Fatalf("unexpected error: %v", err)
 					}
@@ -619,12 +630,15 @@ func TestRunPodLifecycle(t *testing.T) {
 					return
 				}
 				if err == nil {
-					t.Fatalf("expected error for HTTP %d", tc.code)
+					t.Fatalf("expected error for HTTP %d", testCase.code)
 				}
-				if errors.Is(err, errReplace) != tc.wantReplace {
-					t.Errorf("HTTP %d: errors.Is(err, errReplace)=%v want %v (err=%v)", tc.code, errors.Is(err, errReplace), tc.wantReplace, err)
+				if errors.Is(err, errReplace) != testCase.wantReplace {
+					t.Errorf("HTTP %d: errors.Is(err, errReplace)=%v want %v (err=%v)", testCase.code, errors.Is(err, errReplace), testCase.wantReplace, err)
 				}
-				wantPrefix := "runpod " + strconv.Itoa(tc.code) + ": "
+				if errors.Is(err, errKeepDeployment) != testCase.wantKeep {
+					t.Errorf("HTTP %d: errors.Is(err, errKeepDeployment)=%v want %v (err=%v)", testCase.code, errors.Is(err, errKeepDeployment), testCase.wantKeep, err)
+				}
+				wantPrefix := "runpod " + strconv.Itoa(testCase.code) + ": "
 				if !strings.HasPrefix(err.Error(), wantPrefix) {
 					t.Errorf("err=%q want prefix %q", err.Error(), wantPrefix)
 				}
@@ -663,9 +677,9 @@ func TestRunPodLifecycle(t *testing.T) {
 		if err := p.remove("", m, "pod-err"); err == nil || err.Error() != "runpod 500: boom" {
 			t.Errorf("remove 500 err=%v", err)
 		}
-		for _, pth := range paths {
-			if strings.Contains(pth, "network-volume") {
-				t.Fatalf("remove touched network volume path %q", pth)
+		for _, path := range paths {
+			if strings.Contains(path, "network-volume") {
+				t.Fatalf("remove touched network volume path %q", path)
 			}
 		}
 	})
@@ -673,11 +687,11 @@ func TestRunPodLifecycle(t *testing.T) {
 
 func TestRunPodCatalogAndErrorFormat(t *testing.T) {
 	var (
-		mu         sync.Mutex
-		countsHit  []int
-		volLookups int
-		failStatus int
-		b200Avail  = "HIGH"
+		mu            sync.Mutex
+		countsHit     []int
+		volumeLookups int
+		failStatus    int
+		b200Available = "HIGH"
 	)
 
 	p, _ := newTestRunPodProvider(t, func(w http.ResponseWriter, r *http.Request) {
@@ -686,11 +700,11 @@ func TestRunPodCatalogAndErrorFormat(t *testing.T) {
 			return
 		}
 		mu.Lock()
-		fs := failStatus
+		failCode := failStatus
 		failStatus = 0
 		mu.Unlock()
-		if fs != 0 {
-			w.WriteHeader(fs)
+		if failCode != 0 {
+			w.WriteHeader(failCode)
 			_, _ = w.Write([]byte("  " + strings.Repeat("e", 350) + "  "))
 			return
 		}
@@ -698,27 +712,27 @@ func TestRunPodCatalogAndErrorFormat(t *testing.T) {
 		switch r.URL.Path {
 		case "/network-volumes/vol-nl":
 			mu.Lock()
-			volLookups++
+			volumeLookups++
 			mu.Unlock()
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"id": "vol-nl", "name": "weights", "size": 300, "dataCenter": "EU-NL-1", "type": "STANDARD",
 			})
 		case "/catalog/gpus":
-			q := r.URL.Query()
-			if q.Get("include") != "AVAILABILITY" || q.Get("product") != "POD" || q.Get("cloud") != "SECURE" || q.Get("minCudaVersion") != "13.0" {
+			query := r.URL.Query()
+			if query.Get("include") != "AVAILABILITY" || query.Get("product") != "POD" || query.Get("cloud") != "SECURE" || query.Get("minCudaVersion") != "13.0" {
 				t.Errorf("unexpected catalog query: %s", r.URL.RawQuery)
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
-			n, err := strconv.Atoi(q.Get("count"))
+			n, err := strconv.Atoi(query.Get("count"))
 			if err != nil || n < 1 {
-				t.Errorf("bad count=%q", q.Get("count"))
+				t.Errorf("bad count=%q", query.Get("count"))
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
 			mu.Lock()
 			countsHit = append(countsHit, n)
-			availB200 := b200Avail
+			availableB200 := b200Available
 			mu.Unlock()
 
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -735,9 +749,9 @@ func TestRunPodCatalogAndErrorFormat(t *testing.T) {
 					{
 						"id": "NVIDIA B200", "name": "B200", "manufacturer": "NVIDIA",
 						"memory": 180, "secure": true, "price": map[string]any{"secure": 8.99},
-						"maxCount": map[string]any{"secure": 8}, "availability": availB200,
+						"maxCount": map[string]any{"secure": 8}, "availability": availableB200,
 						"dataCenters": []map[string]any{
-							{"id": "US-CA-2", "availability": availB200},
+							{"id": "US-CA-2", "availability": availableB200},
 							{"id": "EU-NL-1", "availability": "NONE"},
 						},
 					},
@@ -758,118 +772,351 @@ func TestRunPodCatalogAndErrorFormat(t *testing.T) {
 		}
 	})
 
-	// Dashboard catalog fetches counts 1,2,4,8, multiplies price & VRAM, sets Label, filters non-Secure/AMD/over-maxCount.
-	dash, err := p.gpus("", nil, false)
-	if err != nil {
-		t.Fatalf("dashboard gpus: %v", err)
-	}
-	if !slices.Equal(countsHit, []int{1, 2, 4, 8}) {
-		t.Fatalf("dashboard countsHit=%v want [1 2 4 8]", countsHit)
-	}
-	byName := map[string]gpuOption{}
-	for _, g := range dash {
-		byName[g.Name] = g
-	}
-	if g := byName["1xNVIDIA B300 SXM6 AC"]; g.Label != "1x B300" || g.MemoryGB != 288 || g.USDPerHour != 10.49 || !g.Available {
-		t.Errorf("1xB300=%+v", g)
-	}
-	if g := byName["2xNVIDIA B200"]; g.Label != "2x B200" || g.MemoryGB != 360 || g.USDPerHour != 17.98 || !g.Available {
-		t.Errorf("2xB200=%+v", g)
-	}
-	// B300 has maxCount.secure=4 so 8xB300 must be omitted, while 8xB200 is present.
-	if _, ok := byName["8xNVIDIA B300 SXM6 AC"]; ok {
-		t.Error("8xB300 exceeds maxCount.secure=4 and should be excluded")
-	}
-	if g := byName["8xNVIDIA B200"]; g.MemoryGB != 1440 || g.USDPerHour != 71.92 {
-		t.Errorf("8xB200=%+v", g)
-	}
-	for _, excluded := range []string{"1xNVIDIA A100-SXM4-40GB", "1xAMD Instinct MI300X"} {
-		if _, ok := byName[excluded]; ok {
-			t.Errorf("%s should be excluded from Secure NVIDIA catalog", excluded)
+	t.Run("dashboard catalog fetches counts 1 2 4 8 and filters non-Secure or AMD", func(t *testing.T) {
+		dashboard, err := p.gpus("", nil, false)
+		if err != nil {
+			t.Fatalf("dashboard gpus: %v", err)
 		}
-	}
+		if !slices.Equal(countsHit, []int{1, 2, 4, 8}) {
+			t.Fatalf("dashboard countsHit=%v want [1 2 4 8]", countsHit)
+		}
+		byName := map[string]gpuOption{}
+		for _, g := range dashboard {
+			byName[g.Name] = g
+		}
+		if g := byName["1xNVIDIA B300 SXM6 AC"]; g.Label != "1x B300" || g.MemoryGB != 288 || g.USDPerHour != 10.49 || !g.Available {
+			t.Errorf("1xB300=%+v", g)
+		}
+		if g := byName["2xNVIDIA B200"]; g.Label != "2x B200" || g.MemoryGB != 360 || g.USDPerHour != 17.98 || !g.Available {
+			t.Errorf("2xB200=%+v", g)
+		}
+		if _, ok := byName["8xNVIDIA B300 SXM6 AC"]; ok {
+			t.Error("8xB300 exceeds maxCount.secure=4 and should be excluded")
+		}
+		if g := byName["8xNVIDIA B200"]; g.MemoryGB != 1440 || g.USDPerHour != 71.92 {
+			t.Errorf("8xB200=%+v", g)
+		}
+		for _, excluded := range []string{"1xNVIDIA A100-SXM4-40GB", "1xAMD Instinct MI300X"} {
+			if _, ok := byName[excluded]; ok {
+				t.Errorf("%s should be excluded from Secure NVIDIA catalog", excluded)
+			}
+		}
+	})
 
-	// Second non-fresh dashboard call hits cache (0 new HTTP calls).
-	countsHit = nil
-	if _, err := p.gpus("", nil, false); err != nil {
-		t.Fatal(err)
-	}
-	if len(countsHit) != 0 {
-		t.Errorf("cached gpus made calls for counts %v", countsHit)
-	}
+	t.Run("cached dashboard call makes zero HTTP calls", func(t *testing.T) {
+		countsHit = nil
+		if _, err := p.gpus("", nil, false); err != nil {
+			t.Fatal(err)
+		}
+		if len(countsHit) != 0 {
+			t.Errorf("cached gpus made calls for counts %v", countsHit)
+		}
+	})
 
-	// Provisioning for a model with a volume scopes availability to the volume's data center and only queries needed counts.
 	m := &Model{
 		ID:     "red-snow",
 		Volume: "vol-nl",
 		GPUs:   []string{"2xNVIDIA B200", "1xNVIDIA B300 SXM6 AC"},
 	}
-	scoped, err := p.gpus("", m, false)
-	if err != nil {
-		t.Fatalf("scoped cached gpus: %v", err)
-	}
-	if len(countsHit) != 0 || volLookups != 1 {
-		t.Errorf("scoped cached: countsHit=%v volLookups=%d want [], 1", countsHit, volLookups)
-	}
-	scopedByName := map[string]gpuOption{}
-	for _, g := range scoped {
-		scopedByName[g.Name] = g
-	}
-	if !scopedByName["1xNVIDIA B300 SXM6 AC"].Available {
-		t.Error("1xB300 should be available in EU-NL-1")
-	}
-	if scopedByName["2xNVIDIA B200"].Available {
-		t.Error("2xB200 is NONE in EU-NL-1 (only HIGH in US-CA-2) and must be unavailable for vol-nl")
-	}
 
-	// fresh=true bypasses catalog cache and fetches only distinct counts in m.GPUs ([1, 2]), keeping cached volume DC.
-	mu.Lock()
-	b200Avail = "NONE"
-	mu.Unlock()
-	freshList, err := p.gpus("", m, true)
-	if err != nil {
-		t.Fatalf("fresh gpus: %v", err)
-	}
-	if !slices.Equal(countsHit, []int{1, 2}) || volLookups != 1 {
-		t.Errorf("fresh scoped: countsHit=%v volLookups=%d want [1 2], 1", countsHit, volLookups)
-	}
-	if len(freshList) == 0 {
-		t.Fatal("fresh list empty")
-	}
-
-	// The fresh fetch updated the cache: a subsequent non-fresh unscoped call observes B200 now NONE without re-fetching.
-	countsHit = nil
-	updated, err := p.gpus("", &Model{ID: "no-vol", GPUs: []string{"2xNVIDIA B200"}}, false)
-	if err != nil {
-		t.Fatalf("post-fresh cached gpus: %v", err)
-	}
-	if len(countsHit) != 0 {
-		t.Errorf("post-fresh cached made HTTP calls: %v", countsHit)
-	}
-	for _, g := range updated {
-		if g.Name == "2xNVIDIA B200" && g.Available {
-			t.Error("2xB200 should now be unavailable after fresh refresh")
+	t.Run("volume scopes availability to volume data center", func(t *testing.T) {
+		scoped, err := p.gpus("", m, false)
+		if err != nil {
+			t.Fatalf("scoped cached gpus: %v", err)
 		}
-	}
+		if len(countsHit) != 0 || volumeLookups != 1 {
+			t.Errorf("scoped cached: countsHit=%v volumeLookups=%d want [], 1", countsHit, volumeLookups)
+		}
+		scopedByName := map[string]gpuOption{}
+		for _, g := range scoped {
+			scopedByName[g.Name] = g
+		}
+		if !scopedByName["1xNVIDIA B300 SXM6 AC"].Available {
+			t.Error("1xB300 should be available in EU-NL-1")
+		}
+		if scopedByName["2xNVIDIA B200"].Available {
+			t.Error("2xB200 is NONE in EU-NL-1 and must be unavailable for vol-nl")
+		}
+	})
 
-	// resetCache clears both catalog and volume DC caches.
-	p.resetCache()
-	countsHit = nil
-	if _, err := p.gpus("", m, false); err != nil {
-		t.Fatalf("after resetCache: %v", err)
-	}
-	if !slices.Equal(countsHit, []int{1, 2}) || volLookups != 2 {
-		t.Errorf("after resetCache: countsHit=%v volLookups=%d want [1 2], 2", countsHit, volLookups)
-	}
+	t.Run("fresh bypasses catalog cache and updates cached availability", func(t *testing.T) {
+		mu.Lock()
+		b200Available = "NONE"
+		mu.Unlock()
+		freshList, err := p.gpus("", m, true)
+		if err != nil {
+			t.Fatalf("fresh gpus: %v", err)
+		}
+		if !slices.Equal(countsHit, []int{1, 2}) || volumeLookups != 1 {
+			t.Errorf("fresh scoped: countsHit=%v volumeLookups=%d want [1 2], 1", countsHit, volumeLookups)
+		}
+		if len(freshList) == 0 {
+			t.Fatal("fresh list empty")
+		}
 
-	// Error format trims and caps body at 300 bytes.
-	mu.Lock()
-	failStatus = http.StatusTooManyRequests
-	mu.Unlock()
-	_, err = p.gpus("", nil, true)
-	if err == nil || !strings.HasPrefix(err.Error(), "runpod 429: ") || len(err.Error()) != len("runpod 429: ")+300 {
-		t.Errorf("error format wrong (len=%d): %v", len(err.Error()), err)
-	}
+		countsHit = nil
+		updated, err := p.gpus("", &Model{ID: "no-vol", GPUs: []string{"2xNVIDIA B200"}}, false)
+		if err != nil {
+			t.Fatalf("post-fresh cached gpus: %v", err)
+		}
+		if len(countsHit) != 0 {
+			t.Errorf("post-fresh cached made HTTP calls: %v", countsHit)
+		}
+		for _, g := range updated {
+			if g.Name == "2xNVIDIA B200" && g.Available {
+				t.Error("2xB200 should now be unavailable after fresh refresh")
+			}
+		}
+	})
+
+	t.Run("resetCache clears catalog and volume data center caches", func(t *testing.T) {
+		p.resetCache()
+		countsHit = nil
+		if _, err := p.gpus("", m, false); err != nil {
+			t.Fatalf("after resetCache: %v", err)
+		}
+		if !slices.Equal(countsHit, []int{1, 2}) || volumeLookups != 2 {
+			t.Errorf("after resetCache: countsHit=%v volumeLookups=%d want [1 2], 2", countsHit, volumeLookups)
+		}
+	})
+
+	t.Run("error body is trimmed and capped at 300 bytes", func(t *testing.T) {
+		mu.Lock()
+		failStatus = http.StatusTooManyRequests
+		mu.Unlock()
+		_, err := p.gpus("", nil, true)
+		if err == nil || !strings.HasPrefix(err.Error(), "runpod 429: ") || len(err.Error()) != len("runpod 429: ")+300 {
+			t.Errorf("error format wrong (len=%d): %v", len(err.Error()), err)
+		}
+	})
+}
+
+func TestRunPodCorrectnessRegressions(t *testing.T) {
+	t.Run("R1 5xx on create keeps linkage and does not create duplicate pod on next GPU", func(t *testing.T) {
+		isolateTestGlobals(t)
+
+		var createHits atomic.Int32
+		p, _ := newTestRunPodProvider(t, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == "GET" && r.URL.Path == "/catalog/gpus":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"gpus": []map[string]any{
+						{"id": "NVIDIA B300 SXM6 AC", "name": "B300", "manufacturer": "NVIDIA", "memory": 288, "secure": true, "price": map[string]any{"secure": 10.49}, "maxCount": map[string]any{"secure": 8}, "availability": "HIGH"},
+						{"id": "NVIDIA B200", "name": "B200", "manufacturer": "NVIDIA", "memory": 180, "secure": true, "price": map[string]any{"secure": 8.99}, "maxCount": map[string]any{"secure": 8}, "availability": "HIGH"},
+					},
+				})
+			case r.Method == "POST" && r.URL.Path == "/pods":
+				createHits.Add(1)
+				w.WriteHeader(http.StatusBadGateway)
+				_, _ = w.Write([]byte("upstream timeout after pod created"))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		})
+		registerProvider(p)
+
+		s := newTestStore(t)
+		modelStore = s
+		m := &Model{ID: "m1", Provider: providerRunPod, HFRepo: "O/M", GPUs: []string{"1xNVIDIA B300 SXM6 AC", "2xNVIDIA B200"}, Context: 32768, DiskGB: 100}
+		m.normalize()
+		if err := s.add(m); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := ensureRunning("", "m1")
+		if err == nil || !strings.HasPrefix(err.Error(), "runpod 502: ") {
+			t.Fatalf("ensureRunning err=%v want runpod 502", err)
+		}
+		var httpErr *providerHTTPError
+		if errors.As(err, &httpErr) {
+			t.Errorf("502 create must not return providerHTTPError (unknown outcome)")
+		}
+		if createHits.Load() != 1 {
+			t.Fatalf("POST /pods hits=%d want 1", createHits.Load())
+		}
+		saved, _ := s.get("m1")
+		if saved.DeployName == "" || saved.EndpointKey == "" {
+			t.Fatalf("linkage dropped on 502 create: %+v", saved)
+		}
+	})
+
+	t.Run("R2 cached readiness skips pod GET across repeated ensureRunning calls", func(t *testing.T) {
+		isolateTestGlobals(t)
+
+		var podGets, probeHits atomic.Int32
+		p, _ := newTestRunPodProvider(t, func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/pods/pod-1":
+				podGets.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{"id": "pod-1", "name": "m1-a", "status": "RUNNING"})
+			case "/proxy/pod-1/8000/v1/models":
+				probeHits.Add(1)
+				w.WriteHeader(http.StatusOK)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		})
+		registerProvider(p)
+
+		s := newTestStore(t)
+		modelStore = s
+		m := &Model{ID: "m1", Provider: providerRunPod, HFRepo: "O/M", GPUs: []string{"1xNVIDIA B300 SXM6 AC"}, Context: 32768, DiskGB: 100, DeployID: "pod-1", DeployName: "m1-a", EndpointKey: "ep-key"}
+		m.normalize()
+		if err := s.add(m); err != nil {
+			t.Fatal(err)
+		}
+
+		for i := 0; i < 20; i++ {
+			if status, err := ensureRunning("", "m1"); err != nil || status != "running" {
+				t.Fatalf("call %d ensureRunning=(%q,%v) want (running,nil)", i, status, err)
+			}
+		}
+		if podGets.Load() != 1 || probeHits.Load() != 1 {
+			t.Errorf("podGets=%d probeHits=%d want 1, 1", podGets.Load(), probeHits.Load())
+		}
+	})
+
+	t.Run("R3 RunPod sends empty callback id on every control-plane and probe call", func(t *testing.T) {
+		var (
+			mu          sync.Mutex
+			callbackIDs []string
+		)
+		p, _ := newTestRunPodProvider(t, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/pods/pod-1" && r.Method == "GET":
+				_ = json.NewEncoder(w).Encode(map[string]any{"id": "pod-1", "name": "m1-a", "status": "RUNNING"})
+			case r.URL.Path == "/proxy/pod-1/8000/v1/models":
+				w.WriteHeader(http.StatusOK)
+			case r.URL.Path == "/pods" && r.Method == "POST":
+				w.WriteHeader(http.StatusCreated)
+				_ = json.NewEncoder(w).Encode(map[string]any{"id": "pod-2", "name": "m1-b", "status": "PROVISIONING"})
+			case r.URL.Path == "/pods/pod-1/action" && r.Method == "POST":
+				_ = json.NewEncoder(w).Encode(map[string]any{"id": "pod-1", "status": "STARTING"})
+			case r.URL.Path == "/pods/pod-1" && r.Method == "DELETE":
+				w.WriteHeader(http.StatusNoContent)
+			case r.URL.Path == "/catalog/gpus":
+				_ = json.NewEncoder(w).Encode(map[string]any{"gpus": []any{}})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		})
+		p.do = func(ctx context.Context, callbackID, method, rawURL string, headers map[string][]string, body []byte) (*pluginapi.HTTPResponse, error) {
+			mu.Lock()
+			callbackIDs = append(callbackIDs, callbackID)
+			mu.Unlock()
+			return testHTTPDo(ctx, callbackID, method, rawURL, headers, body)
+		}
+
+		m := &Model{ID: "m1", Provider: providerRunPod, HFRepo: "O/M", DiskGB: 100, DeployID: "pod-1", DeployName: "m1-a", EndpointKey: "ep-secret-cb"}
+		_, _ = p.status("cb-inbound-1", []*Model{m})
+		_, _ = p.create("cb-inbound-1", m, "1xNVIDIA B300 SXM6 AC")
+		_ = p.start("cb-inbound-1", m, &deployment{ID: "pod-1"})
+		_ = p.stop("cb-inbound-1", m, &deployment{ID: "pod-1"})
+		_ = p.remove("cb-inbound-1", m, "pod-1")
+		_, _ = p.gpus("cb-inbound-1", nil, true)
+
+		if len(callbackIDs) == 0 {
+			t.Fatal("expected HTTP calls")
+		}
+		for i, id := range callbackIDs {
+			if id != "" {
+				t.Errorf("call %d leaked inbound callbackID %q", i, id)
+			}
+		}
+	})
+
+	t.Run("R4 409, 429, and 5xx on start keep stopped pod and mark no GPU failed", func(t *testing.T) {
+		isolateTestGlobals(t)
+
+		for _, code := range []int{http.StatusConflict, http.StatusTooManyRequests, http.StatusServiceUnavailable} {
+			t.Run(strconv.Itoa(code), func(t *testing.T) {
+				var deleted, created atomic.Int32
+				p, _ := newTestRunPodProvider(t, func(w http.ResponseWriter, r *http.Request) {
+					switch {
+					case r.Method == "GET" && r.URL.Path == "/pods/pod-1":
+						_ = json.NewEncoder(w).Encode(map[string]any{"id": "pod-1", "name": "m1-a", "status": "EXITED", "gpu": map[string]any{"id": "NVIDIA B300 SXM6 AC", "count": 1}})
+					case r.Method == "GET" && r.URL.Path == "/catalog/gpus":
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"gpus": []map[string]any{
+								{"id": "NVIDIA B300 SXM6 AC", "name": "B300", "manufacturer": "NVIDIA", "memory": 288, "secure": true, "price": map[string]any{"secure": 10.49}, "maxCount": map[string]any{"secure": 8}, "availability": "HIGH"},
+								{"id": "NVIDIA B200", "name": "B200", "manufacturer": "NVIDIA", "memory": 180, "secure": true, "price": map[string]any{"secure": 8.99}, "maxCount": map[string]any{"secure": 8}, "availability": "HIGH"},
+							},
+						})
+					case r.Method == "POST" && r.URL.Path == "/pods/pod-1/action":
+						w.WriteHeader(code)
+						_, _ = w.Write([]byte("temporary start error"))
+					case r.Method == "DELETE":
+						deleted.Add(1)
+						w.WriteHeader(http.StatusNoContent)
+					case r.Method == "POST" && r.URL.Path == "/pods":
+						created.Add(1)
+						w.WriteHeader(http.StatusCreated)
+						_ = json.NewEncoder(w).Encode(map[string]any{"id": "pod-2", "name": "m1-b", "status": "PROVISIONING"})
+					default:
+						w.WriteHeader(http.StatusNotFound)
+					}
+				})
+				registerProvider(p)
+
+				s := newTestStore(t)
+				modelStore = s
+				m := &Model{
+					ID: "m1", Provider: providerRunPod, HFRepo: "O/M",
+					GPUs: []string{"1xNVIDIA B300 SXM6 AC", "2xNVIDIA B200"}, Context: 32768, DiskGB: 100,
+					DeployID: "pod-1", DeployName: "m1-a", GPU: "1xNVIDIA B300 SXM6 AC",
+				}
+				m.normalize()
+				if err := s.add(m); err != nil {
+					t.Fatal(err)
+				}
+
+				_, err := ensureRunning("", "m1")
+				wantPrefix := "runpod " + strconv.Itoa(code) + ": "
+				if err == nil || !strings.HasPrefix(err.Error(), wantPrefix) {
+					t.Fatalf("ensureRunning err=%v want prefix %q", err, wantPrefix)
+				}
+				if deleted.Load() != 0 || created.Load() != 0 {
+					t.Errorf("deleted=%d created=%d want 0, 0", deleted.Load(), created.Load())
+				}
+				if s.recentlyFailed("m1", time.Now().Unix())["1xNVIDIA B300 SXM6 AC"] {
+					t.Error("GPU should not be marked failed")
+				}
+			})
+		}
+	})
+
+	t.Run("R5 ensureRunning probes a warming pod at most once across fast and locked paths", func(t *testing.T) {
+		isolateTestGlobals(t)
+
+		var probeHits atomic.Int32
+		p, _ := newTestRunPodProvider(t, func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/pods/pod-1":
+				_ = json.NewEncoder(w).Encode(map[string]any{"id": "pod-1", "name": "m1-a", "status": "RUNNING"})
+			case "/proxy/pod-1/8000/v1/models":
+				probeHits.Add(1)
+				w.WriteHeader(http.StatusBadGateway)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		})
+		registerProvider(p)
+
+		s := newTestStore(t)
+		modelStore = s
+		m := &Model{ID: "m1", Provider: providerRunPod, HFRepo: "O/M", GPUs: []string{"1xNVIDIA B300 SXM6 AC"}, Context: 32768, DiskGB: 100, DeployID: "pod-1", DeployName: "m1-a", EndpointKey: "ep-key"}
+		m.normalize()
+		if err := s.add(m); err != nil {
+			t.Fatal(err)
+		}
+
+		if status, err := ensureRunning("", "m1"); err != nil || status != "initializing" {
+			t.Fatalf("ensureRunning=(%q,%v) want (initializing,nil)", status, err)
+		}
+		if probeHits.Load() != 1 {
+			t.Errorf("probeHits=%d want 1 across fast and locked paths", probeHits.Load())
+		}
+	})
 }
 
 func toStrings(v any) []string {

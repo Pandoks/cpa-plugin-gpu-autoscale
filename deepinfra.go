@@ -1,9 +1,7 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"strings"
 	"sync"
@@ -30,10 +28,34 @@ func (p *deepInfraProvider) label() string                       { return "DeepI
 func (p *deepInfraProvider) coldStart() string                   { return "~12 min" }
 func (p *deepInfraProvider) validateCredential(raw string) error { return validateBearerKey(raw) }
 
+func (p *deepInfraProvider) upstream(m *Model, anthropic bool) (string, map[string][]string, string) {
+	headers := map[string][]string{
+		"Authorization": {"Bearer " + providerCredential(providerDeepInfra)},
+		"Content-Type":  {"application/json"},
+	}
+	model := m.DeployName
+	if model == "" {
+		model = m.ID
+	}
+	if anthropic {
+		headers["anthropic-version"] = []string{"2023-06-01"}
+		return p.baseURL + "/anthropic/v1/messages", headers, model
+	}
+	return p.baseURL + "/v1/openai/chat/completions", headers, model
+}
+
 func (p *deepInfraProvider) resetCache() {
 	p.gpuMu.Lock()
 	p.gpuCache, p.gpuCacheTime = nil, time.Time{}
 	p.gpuMu.Unlock()
+}
+
+func (p *deepInfraProvider) doJSON(callbackID, method, endpointPath string, reqBody, out any) error {
+	headers, err := bearerAuthHeader(p)
+	if err != nil {
+		return err
+	}
+	return doJSON(p.do, providerDeepInfra, callbackID, method, p.baseURL+endpointPath, headers, reqBody, out)
 }
 
 type diDeployment struct {
@@ -49,8 +71,8 @@ var diGone = map[string]bool{"deleted": true, "deleting": true}
 
 func (d *diDeployment) toDeployment() *deployment {
 	var updatedAt int64
-	if t, err := time.Parse(time.RFC3339, d.UpdatedAt); err == nil {
-		updatedAt = t.Unix()
+	if parsed, err := time.Parse(time.RFC3339, d.UpdatedAt); err == nil {
+		updatedAt = parsed.Unix()
 	}
 	return &deployment{
 		ID:         d.DeployID,
@@ -61,37 +83,7 @@ func (d *diDeployment) toDeployment() *deployment {
 	}
 }
 
-func (p *deepInfraProvider) authHeaders() (map[string][]string, error) {
-	key := providerCredential(providerDeepInfra)
-	if key == "" {
-		return nil, missingCredentialError(p)
-	}
-	return map[string][]string{
-		"Authorization": {"Bearer " + key},
-		"Content-Type":  {"application/json"},
-	}, nil
-}
-
-func (p *deepInfraProvider) list(callbackID string) ([]diDeployment, error) {
-	headers, err := p.authHeaders()
-	if err != nil {
-		return nil, err
-	}
-	resp, err := p.do(context.Background(), callbackID, "GET", p.baseURL+"/deploy/list", headers, nil)
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, providerError(providerDeepInfra, resp.StatusCode, resp.Body)
-	}
-	var all []diDeployment
-	if err := json.Unmarshal(resp.Body, &all); err != nil {
-		return nil, fmt.Errorf("decode deploy list: %w", err)
-	}
-	return all, nil
-}
-
-func matchesDIName(listed, saved string) bool {
+func matchesDeepInfraName(listed, saved string) bool {
 	if listed == saved {
 		return true
 	}
@@ -103,7 +95,7 @@ func matchesDIName(listed, saved string) bool {
 	return ok && suffix == saved
 }
 
-func matchDIDeployment(all []diDeployment, m *Model) *deployment {
+func matchDeepInfraDeployment(all []diDeployment, m *Model) *deployment {
 	if m.DeployID != "" {
 		for i := range all {
 			if all[i].DeployID == m.DeployID && !diGone[all[i].Status] {
@@ -113,7 +105,7 @@ func matchDIDeployment(all []diDeployment, m *Model) *deployment {
 	}
 	if m.DeployName != "" {
 		for i := range all {
-			if !diGone[all[i].Status] && matchesDIName(all[i].ModelName, m.DeployName) {
+			if !diGone[all[i].Status] && matchesDeepInfraName(all[i].ModelName, m.DeployName) {
 				return all[i].toDeployment()
 			}
 		}
@@ -135,13 +127,13 @@ func (p *deepInfraProvider) status(callbackID string, models []*Model) (map[stri
 		return out, nil
 	}
 
-	all, err := p.list(callbackID)
-	if err != nil {
+	var all []diDeployment
+	if err := p.doJSON(callbackID, "GET", "/deploy/list", nil, &all); err != nil {
 		return nil, err
 	}
 
 	for _, m := range models {
-		if dep := matchDIDeployment(all, m); dep != nil {
+		if dep := matchDeepInfraDeployment(all, m); dep != nil {
 			out[m.ID] = dep
 		}
 	}
@@ -154,6 +146,7 @@ func diCreateBody(m *Model, gpuConfig, name string) map[string]any {
 	if m.Revision != "" {
 		hf["revision"] = m.Revision
 	}
+
 	standardArgs := map[string]any{
 		"max_context_size": m.Context,
 		"kv_cache_dtype":   "fp8",
@@ -161,6 +154,7 @@ func diCreateBody(m *Model, gpuConfig, name string) map[string]any {
 	if m.Quantization != "" {
 		standardArgs["quantization"] = m.Quantization
 	}
+
 	extraArgs := []string{}
 	if m.ToolParser != "" {
 		extraArgs = append(extraArgs, "--enable-auto-tool-choice", "--tool-call-parser", m.ToolParser)
@@ -182,6 +176,7 @@ func diCreateBody(m *Model, gpuConfig, name string) map[string]any {
 	if len(m.ExtraArgs) > 0 {
 		extraArgs = append(extraArgs, m.ExtraArgs...)
 	}
+
 	body := map[string]any{
 		"model_name":     name,
 		"gpu":            gpu,
@@ -198,80 +193,33 @@ func diCreateBody(m *Model, gpuConfig, name string) map[string]any {
 }
 
 func (p *deepInfraProvider) create(callbackID string, m *Model, gpu string) (*deployment, error) {
-	headers, err := p.authHeaders()
-	if err != nil {
-		return nil, err
-	}
-
-	body, _ := json.Marshal(diCreateBody(m, gpu, m.DeployName))
-	resp, err := p.do(context.Background(), callbackID, "POST", p.baseURL+"/deploy/llm", headers, body)
-	if err != nil {
-		return nil, err
-	}
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		// A concurrent create may have won; adopt a live existing one.
-		if deps, findErr := p.status(callbackID, []*Model{m}); findErr == nil {
-			if existing := deps[m.ID]; existing != nil {
-				return existing, nil
-			}
-		}
-		return nil, providerError(providerDeepInfra, resp.StatusCode, resp.Body)
-	}
-
 	var dep diDeployment
-	if err := json.Unmarshal(resp.Body, &dep); err != nil {
-		return nil, fmt.Errorf("decode create response: %w", err)
+	if err := p.doJSON(callbackID, "POST", "/deploy/llm", diCreateBody(m, gpu, m.DeployName), &dep); err != nil {
+		return nil, err
 	}
 	return dep.toDeployment(), nil
 }
 
 func (p *deepInfraProvider) start(callbackID string, _ *Model, dep *deployment) error {
-	return p.lifecycle(callbackID, dep.ID, "start")
+	return p.doJSON(callbackID, "POST", "/deploy/"+dep.ID+"/start", nil, nil)
 }
 
 // DeepInfra rejects min_instances:0, so POST /deploy/{id}/stop is its scale-to-zero mechanism.
 func (p *deepInfraProvider) stop(callbackID string, _ *Model, dep *deployment) error {
-	return p.lifecycle(callbackID, dep.ID, "stop")
-}
-
-func (p *deepInfraProvider) lifecycle(callbackID, deployID, action string) error {
-	headers, err := p.authHeaders()
-	if err != nil {
-		return err
-	}
-	resp, err := p.do(context.Background(), callbackID, "POST", p.baseURL+"/deploy/"+deployID+"/"+action, headers, nil)
-	if err != nil {
-		return err
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return providerError(providerDeepInfra, resp.StatusCode, resp.Body)
-	}
-	return nil
+	return p.doJSON(callbackID, "POST", "/deploy/"+dep.ID+"/stop", nil, nil)
 }
 
 func (p *deepInfraProvider) remove(callbackID string, _ *Model, deployID string) error {
-	headers, err := p.authHeaders()
-	if err != nil {
-		return err
-	}
-	resp, err := p.do(context.Background(), callbackID, "DELETE", p.baseURL+"/deploy/"+deployID, headers, nil)
-	if err != nil {
-		return err
-	}
-	if resp.StatusCode == http.StatusNotFound {
+	err := p.doJSON(callbackID, "DELETE", "/deploy/"+deployID, nil, nil)
+	if isHTTPStatus(err, http.StatusNotFound) {
 		return nil
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return providerError(providerDeepInfra, resp.StatusCode, resp.Body)
-	}
-	return nil
+	return err
 }
 
 func (p *deepInfraProvider) gpus(callbackID string, _ *Model, fresh bool) ([]gpuOption, error) {
-	headers, err := p.authHeaders()
-	if err != nil {
-		return nil, err
+	if providerCredential(providerDeepInfra) == "" {
+		return nil, missingCredentialError(p)
 	}
 	if !fresh {
 		p.gpuMu.Lock()
@@ -283,13 +231,6 @@ func (p *deepInfraProvider) gpus(callbackID string, _ *Model, fresh bool) ([]gpu
 		p.gpuMu.Unlock()
 	}
 
-	resp, err := p.do(context.Background(), callbackID, "GET", p.baseURL+"/deploy/llm/gpu_availability", headers, nil)
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, providerError(providerDeepInfra, resp.StatusCode, resp.Body)
-	}
 	var parsed struct {
 		GPUs []struct {
 			GPUConfig  string  `json:"gpu_config"`
@@ -297,12 +238,13 @@ func (p *deepInfraProvider) gpus(callbackID string, _ *Model, fresh bool) ([]gpu
 			Available  bool    `json:"available"`
 		} `json:"gpus"`
 	}
-	if err := json.Unmarshal(resp.Body, &parsed); err != nil {
-		return nil, fmt.Errorf("decode gpu availability: %w", err)
+	if err := p.doJSON(callbackID, "GET", "/deploy/llm/gpu_availability", nil, &parsed); err != nil {
+		return nil, err
 	}
+
 	out := make([]gpuOption, 0, len(parsed.GPUs))
-	for _, g := range parsed.GPUs {
-		out = append(out, gpuOption{Name: g.GPUConfig, USDPerHour: g.USDPerHour, Available: g.Available})
+	for _, option := range parsed.GPUs {
+		out = append(out, gpuOption{Name: option.GPUConfig, USDPerHour: option.USDPerHour, Available: option.Available})
 	}
 
 	p.gpuMu.Lock()
@@ -310,20 +252,4 @@ func (p *deepInfraProvider) gpus(callbackID string, _ *Model, fresh bool) ([]gpu
 	p.gpuCacheTime = time.Now()
 	p.gpuMu.Unlock()
 	return out, nil
-}
-
-func (p *deepInfraProvider) upstream(m *Model, anthropic bool) (string, map[string][]string, string) {
-	headers := map[string][]string{
-		"Authorization": {"Bearer " + providerCredential(providerDeepInfra)},
-		"Content-Type":  {"application/json"},
-	}
-	model := m.DeployName
-	if model == "" {
-		model = m.ID
-	}
-	if anthropic {
-		headers["anthropic-version"] = []string{"2023-06-01"}
-		return p.baseURL + "/anthropic/v1/messages", headers, model
-	}
-	return p.baseURL + "/v1/openai/chat/completions", headers, model
 }

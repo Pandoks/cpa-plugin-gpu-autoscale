@@ -1,13 +1,16 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,8 +27,20 @@ const (
 	gpuCacheTTL = 5 * time.Minute
 )
 
-// errReplace tells core to recreate the deployment without marking its GPU failed.
-var errReplace = errors.New("replace deployment")
+var (
+	// errReplace tells core to recreate the deployment without marking its GPU failed.
+	errReplace = errors.New("replace deployment")
+	// errKeepDeployment tells core to keep the deployment and report the start error without marking its GPU failed.
+	errKeepDeployment = errors.New("keep deployment")
+)
+
+type startDispositionError struct {
+	err    error
+	target error
+}
+
+func (e *startDispositionError) Error() string   { return e.err.Error() }
+func (e *startDispositionError) Unwrap() []error { return []error{e.err, e.target} }
 
 type httpDoFunc func(ctx context.Context, callbackID, method, url string, headers map[string][]string, body []byte) (*pluginapi.HTTPResponse, error)
 
@@ -112,6 +127,7 @@ type providerHTTPError struct {
 	providerID string
 	status     int
 	message    string
+	body       []byte
 }
 
 func (e *providerHTTPError) Error() string {
@@ -119,15 +135,58 @@ func (e *providerHTTPError) Error() string {
 }
 
 func providerError(providerID string, status int, body []byte) error {
-	msg := strings.TrimSpace(string(body))
-	if len(msg) > 300 {
-		msg = msg[:300]
+	message := strings.TrimSpace(string(body))
+	if len(message) > 300 {
+		message = message[:300]
 	}
-	return &providerHTTPError{providerID: providerID, status: status, message: msg}
+	return &providerHTTPError{providerID: providerID, status: status, message: message, body: body}
+}
+
+func isHTTPStatus(err error, status int) bool {
+	var httpErr *providerHTTPError
+	return errors.As(err, &httpErr) && httpErr.status == status
 }
 
 func missingCredentialError(p provider) error {
 	return fmt.Errorf("%s API key not configured", p.label())
+}
+
+func bearerAuthHeader(p provider) (map[string][]string, error) {
+	key := providerCredential(p.id())
+	if key == "" {
+		return nil, missingCredentialError(p)
+	}
+	return map[string][]string{"Authorization": {"Bearer " + key}}, nil
+}
+
+func doJSON(do httpDoFunc, providerID, callbackID, method, rawURL string, headers map[string][]string, reqBody, out any) error {
+	var raw []byte
+	if reqBody != nil {
+		var err error
+		raw, err = json.Marshal(reqBody)
+		if err != nil {
+			return fmt.Errorf("marshal %s request: %w", providerID, err)
+		}
+		headers = maps.Clone(headers)
+		if headers == nil {
+			headers = map[string][]string{}
+		}
+		headers["Content-Type"] = []string{"application/json"}
+	}
+
+	resp, err := do(context.Background(), callbackID, method, rawURL, headers, raw)
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return providerError(providerID, resp.StatusCode, resp.Body)
+	}
+	if out != nil {
+		if err := json.Unmarshal(resp.Body, out); err != nil {
+			return fmt.Errorf("decode %s response: %w", providerID, err)
+		}
+	}
+	return nil
 }
 
 func validateBearerKey(raw string) error {
@@ -152,20 +211,37 @@ func randomEndpointKey() string {
 	return hex.EncodeToString(raw[:])
 }
 
+func compareGPUPrice(a, b float64) int {
+	switch {
+	case a <= 0 && b <= 0:
+		return 0
+	case a <= 0:
+		return 1
+	case b <= 0:
+		return -1
+	default:
+		return cmp.Compare(a, b)
+	}
+}
+
 func rankGPUs(wanted []string, catalog []gpuOption, failed map[string]bool) []string {
 	price := map[string]float64{}
-	for _, g := range catalog {
-		if g.Available {
-			price[g.Name] = g.USDPerHour
+	for _, option := range catalog {
+		if option.Available {
+			price[option.Name] = option.USDPerHour
 		}
 	}
+
 	out := []string{}
 	for _, gpu := range wanted {
 		if _, ok := price[gpu]; ok && !failed[gpu] {
 			out = append(out, gpu)
 		}
 	}
-	sort.SliceStable(out, func(i, j int) bool { return price[out[i]] < price[out[j]] })
+
+	slices.SortStableFunc(out, func(a, b string) int {
+		return compareGPUPrice(price[a], price[b])
+	})
 	return out
 }
 
@@ -178,7 +254,7 @@ func dashboardStatus(dep *deployment) string {
 		return "running"
 	case "stopped":
 		return "scaled-to-zero"
-	case "downloading", "deploying", "initializing":
+	case "downloading", "deploying", "initializing", "stopping":
 		return dep.Status
 	case "failed":
 		return "failed"
