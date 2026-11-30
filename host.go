@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -20,6 +21,19 @@ type hostHTTPRequest struct {
 	Headers        map[string][]string        `json:"headers,omitempty"`
 	Body           []byte                     `json:"body,omitempty"`
 	WireProfile    *pluginapi.HTTPWireProfile `json:"wire_profile,omitempty"`
+}
+
+type hostHTTPOperationOpenRequest struct {
+	HostCallbackID string `json:"host_callback_id,omitempty"`
+}
+
+type hostHTTPOperationOpenResponse struct {
+	OperationID string `json:"operation_id"`
+}
+
+type hostHTTPCancelRequest struct {
+	HostCallbackID string `json:"host_callback_id,omitempty"`
+	OperationID    string `json:"operation_id"`
 }
 
 type hostHTTPStreamResponse struct {
@@ -50,10 +64,48 @@ type hostStreamEmitRequest struct {
 }
 
 // httpDo performs a non-streaming outbound HTTP request through the host (so CPA's request-log
-// and proxy settings apply). callbackID scopes the call to the live inbound request; it may be "".
-func httpDo(callbackID, method, url string, headers map[string][]string, body []byte) (*pluginapi.HTTPResponse, error) {
+// and proxy settings apply). When ctx is cancelable, an operation id is opened so cancellation or
+// deadline expiry aborts the in-flight host call via host.http.cancel.
+func httpDo(ctx context.Context, callbackID, method, url string, headers map[string][]string, body []byte) (*pluginapi.HTTPResponse, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	var operationID string
+	if ctx != nil && ctx.Done() != nil {
+		openReq, _ := json.Marshal(hostHTTPOperationOpenRequest{HostCallbackID: callbackID})
+		rawOpen, err := callHost(pluginabi.MethodHostHTTPOperationOpen, openReq)
+		if err != nil {
+			return nil, err
+		}
+		var opened hostHTTPOperationOpenResponse
+		if err := json.Unmarshal(rawOpen, &opened); err != nil {
+			return nil, fmt.Errorf("decode host http operation open: %w", err)
+		}
+		operationID = opened.OperationID
+
+		done := make(chan struct{})
+		finished := make(chan struct{})
+		go func() {
+			defer close(finished)
+			select {
+			case <-ctx.Done():
+				cancelReq, _ := json.Marshal(hostHTTPCancelRequest{
+					HostCallbackID: callbackID,
+					OperationID:    operationID,
+				})
+				_, _ = callHost(pluginabi.MethodHostHTTPCancel, cancelReq)
+			case <-done:
+			}
+		}()
+		defer func() {
+			close(done)
+			<-finished
+		}()
+	}
+
 	reqBytes, _ := json.Marshal(hostHTTPRequest{
 		HostCallbackID: callbackID,
+		OperationID:    operationID,
 		Method:         method,
 		URL:            url,
 		Headers:        headers,

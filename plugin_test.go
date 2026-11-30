@@ -1,9 +1,14 @@
 package main
 
 import (
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -25,6 +30,7 @@ func TestParseGPU(t *testing.T) {
 		{"2xH200-141GB", "H200-141GB", 2, false},
 		{"1xA100-80GB", "A100-80GB", 1, false},
 		{"8xB200-180GB", "B200-180GB", 8, false},
+		{"1xNVIDIA B300 SXM6 AC", "NVIDIA B300 SXM6 AC", 1, false},
 		{"H200-141GB", "", 0, true},
 		{"0xH200-141GB", "", 0, true},
 		{"", "", 0, true},
@@ -57,31 +63,58 @@ func TestNormalizeModelID(t *testing.T) {
 }
 
 func TestModelValidate(t *testing.T) {
-	good := &Model{ID: "red-snow", HFRepo: "Owner/Model", GPUs: []string{"2xH200-141GB", "1xB300-270GB"}, Context: 1048576, LoopGuard: loopGuardOn}
-	good.normalize()
-	if err := good.validate(); err != nil {
-		t.Fatalf("good model rejected: %v", err)
+	good := []*Model{
+		{ID: "red-snow", HFRepo: "Owner/Model", GPUs: []string{"2xH200-141GB", "1xB300-270GB"}, Context: 1048576, LoopGuard: loopGuardOn, ExtraArgs: []string{"--enable-prefix-caching"}},
+		{ID: "rp-vllm", Provider: providerRunPod, HFRepo: "Owner/Model", GPUs: []string{"1xNVIDIA B300 SXM6 AC"}, Context: 131072, DiskGB: 300, GenerationConfig: map[string]any{"temperature": 0.7}},
+		{ID: "rp-sglang", Provider: providerRunPod, Runtime: runtimeSGLang, HFRepo: "Owner/Model", GPUs: []string{"2xNVIDIA B200"}, Context: 131072, DiskGB: 80, Volume: "vol-123", Image: "lmsysorg/sglang:v0.5.20-cu130", ExtraArgs: []string{"--disable-cuda-graph"}},
+		{ID: "neb-sglang", Provider: providerNebius, Runtime: runtimeSGLang, HFRepo: "Owner/Model", GPUs: []string{"1xB300"}, Context: 131072, DiskGB: 350, Volume: "fs-abc"},
 	}
-	if good.MaxBatchSize != defaultMaxBatchSize {
-		t.Errorf("normalize MaxBatchSize=%d want %d", good.MaxBatchSize, defaultMaxBatchSize)
+	for _, m := range good {
+		m.normalize()
+		if err := m.validate(); err != nil {
+			t.Fatalf("good model %s rejected: %v", m.ID, err)
+		}
+		if m.MaxBatchSize != defaultMaxBatchSize {
+			t.Errorf("%s normalize MaxBatchSize=%d want %d", m.ID, m.MaxBatchSize, defaultMaxBatchSize)
+		}
+	}
+	if good[0].Provider != providerDeepInfra || good[0].Runtime != "" {
+		t.Errorf("deepinfra defaults wrong: provider=%q runtime=%q", good[0].Provider, good[0].Runtime)
+	}
+	if good[1].Runtime != runtimeVLLM {
+		t.Errorf("runpod default runtime=%q want %q", good[1].Runtime, runtimeVLLM)
 	}
 
-	bad := []*Model{
-		{ID: "bad id!", HFRepo: "Owner/Model", GPUs: []string{"2xH200-141GB"}, Context: 1},
-		{ID: "ok", HFRepo: "noslash", GPUs: []string{"2xH200-141GB"}, Context: 1},
-		{ID: "ok", HFRepo: "a/b/c", GPUs: []string{"2xH200-141GB"}, Context: 1},
-		{ID: "ok", HFRepo: "Owner/Model", GPUs: []string{"H200"}, Context: 1},
-		{ID: "ok", HFRepo: "Owner/Model", GPUs: []string{"2xH200-141GB"}, Context: 0},
-		{ID: "ok", HFRepo: "Owner/Model", GPUs: []string{"2xH200-141GB"}, Context: 1, GenerationConfig: map[string]any{"presence": 1.5}},
-		{ID: "ok", HFRepo: "Owner/Model", GPUs: []string{"2xH200-141GB"}, Context: 1, GenerationConfig: map[string]any{"top_p": "0.9"}},
-		{ID: "ok", HFRepo: "Owner/Model", GPUs: []string{"2xH200-141GB"}, Context: 1, SpeculativeConfig: map[string]any{"model": "Owner/Draft"}},
-		{ID: "ok", HFRepo: "Owner/Model", GPUs: []string{"2xH200-141GB"}, Context: 1, LoopGuard: "auto"},
-		{ID: "ok", HFRepo: "Owner/Model", Context: 1},
-		{ID: "ok", HFRepo: "Owner/Model", GPUs: []string{"1xA100-80GB", "1xA100-80GB"}, Context: 1},
+	bad := []struct {
+		name string
+		m    *Model
+	}{
+		{"bad id", &Model{ID: "bad id!", HFRepo: "Owner/Model", GPUs: []string{"2xH200-141GB"}, Context: 1}},
+		{"no slash", &Model{ID: "ok", HFRepo: "noslash", GPUs: []string{"2xH200-141GB"}, Context: 1}},
+		{"extra slash", &Model{ID: "ok", HFRepo: "a/b/c", GPUs: []string{"2xH200-141GB"}, Context: 1}},
+		{"bad gpu", &Model{ID: "ok", HFRepo: "Owner/Model", GPUs: []string{"H200"}, Context: 1}},
+		{"zero context", &Model{ID: "ok", HFRepo: "Owner/Model", GPUs: []string{"2xH200-141GB"}, Context: 0}},
+		{"bad gen key", &Model{ID: "ok", HFRepo: "Owner/Model", GPUs: []string{"2xH200-141GB"}, Context: 1, GenerationConfig: map[string]any{"presence": 1.5}}},
+		{"non-numeric gen val", &Model{ID: "ok", HFRepo: "Owner/Model", GPUs: []string{"2xH200-141GB"}, Context: 1, GenerationConfig: map[string]any{"top_p": "0.9"}}},
+		{"spec without method", &Model{ID: "ok", HFRepo: "Owner/Model", GPUs: []string{"2xH200-141GB"}, Context: 1, SpeculativeConfig: map[string]any{"model": "Owner/Draft"}}},
+		{"bad loop guard", &Model{ID: "ok", HFRepo: "Owner/Model", GPUs: []string{"2xH200-141GB"}, Context: 1, LoopGuard: "auto"}},
+		{"no gpus", &Model{ID: "ok", HFRepo: "Owner/Model", Context: 1}},
+		{"duplicate gpu", &Model{ID: "ok", HFRepo: "Owner/Model", GPUs: []string{"1xA100-80GB", "1xA100-80GB"}, Context: 1}},
+		{"unknown provider", &Model{ID: "ok", Provider: "unknown", HFRepo: "Owner/Model", GPUs: []string{"1xA100"}, Context: 1, DiskGB: 100}},
+		{"deepinfra runtime", &Model{ID: "ok", Provider: providerDeepInfra, Runtime: runtimeVLLM, HFRepo: "Owner/Model", GPUs: []string{"1xH200-141GB"}, Context: 1}},
+		{"deepinfra image", &Model{ID: "ok", Provider: providerDeepInfra, Image: "vllm/vllm-openai:v0.34.0", HFRepo: "Owner/Model", GPUs: []string{"1xH200-141GB"}, Context: 1}},
+		{"deepinfra disk_gb", &Model{ID: "ok", Provider: providerDeepInfra, DiskGB: 200, HFRepo: "Owner/Model", GPUs: []string{"1xH200-141GB"}, Context: 1}},
+		{"deepinfra volume", &Model{ID: "ok", Provider: providerDeepInfra, Volume: "vol-1", HFRepo: "Owner/Model", GPUs: []string{"1xH200-141GB"}, Context: 1}},
+		{"runpod missing disk_gb", &Model{ID: "ok", Provider: providerRunPod, HFRepo: "Owner/Model", GPUs: []string{"1xNVIDIA B200"}, Context: 1}},
+		{"nebius negative disk_gb", &Model{ID: "ok", Provider: providerNebius, DiskGB: -10, HFRepo: "Owner/Model", GPUs: []string{"1xB300"}, Context: 1}},
+		{"invalid runtime", &Model{ID: "ok", Provider: providerRunPod, Runtime: "tgi", DiskGB: 100, HFRepo: "Owner/Model", GPUs: []string{"1xNVIDIA B200"}, Context: 1}},
+		{"sglang generation_config", &Model{ID: "ok", Provider: providerRunPod, Runtime: runtimeSGLang, DiskGB: 100, HFRepo: "Owner/Model", GPUs: []string{"1xNVIDIA B200"}, Context: 1, GenerationConfig: map[string]any{"temperature": 0.7}}},
+		{"sglang speculative_config", &Model{ID: "ok", Provider: providerNebius, Runtime: runtimeSGLang, DiskGB: 100, HFRepo: "Owner/Model", GPUs: []string{"1xB300"}, Context: 1, SpeculativeConfig: map[string]any{"method": "dflash"}}},
+		{"image with whitespace", &Model{ID: "ok", Provider: providerRunPod, DiskGB: 100, Image: "bad image", HFRepo: "Owner/Model", GPUs: []string{"1xNVIDIA B200"}, Context: 1}},
 	}
-	for i, m := range bad {
-		if err := m.validate(); err == nil {
-			t.Errorf("bad model %d accepted", i)
+	for _, c := range bad {
+		if err := c.m.validate(); err == nil {
+			t.Errorf("bad model %q accepted", c.name)
 		}
 	}
 }
@@ -172,13 +205,13 @@ func TestApplyConfigDefaults(t *testing.T) {
 	if cfg.IdleMinutes != defaultIdleMinutes {
 		t.Errorf("defaults not applied: %+v", cfg)
 	}
-	if cfg.StateFile == "" {
-		t.Error("state file default empty")
+	if !strings.HasSuffix(cfg.StateFile, "gpu-autoscale-state.json") {
+		t.Errorf("state file default=%q want gpu-autoscale-state.json suffix", cfg.StateFile)
 	}
 
-	cfg = applyConfigYAML([]byte("idle-minutes: 5\n"))
-	if cfg.IdleMinutes != 5 {
-		t.Errorf("idle-minutes=%d want 5", cfg.IdleMinutes)
+	cfg = applyConfigYAML([]byte("idle-minutes: 5\nnebius-project-id: project-e00abc\n"))
+	if cfg.IdleMinutes != 5 || cfg.NebiusProjectID != "project-e00abc" {
+		t.Errorf("parsed config=%+v want idle=5 nebius-project-id=project-e00abc", cfg)
 	}
 }
 
@@ -201,6 +234,7 @@ func TestDICreateBody(t *testing.T) {
 		Context: 1048576, ToolParser: "glm47", ReasoningParser: "glm45", EnableThinking: true,
 		GenerationConfig:  map[string]any{"presence_penalty": 1.5},
 		SpeculativeConfig: map[string]any{"method": "dflash", "model": "Owner/Draft", "num_speculative_tokens": 8},
+		ExtraArgs:         []string{"--gpu-memory-utilization", "0.9"},
 	}
 	m.normalize()
 	body := diCreateBody(m, "2xH200-141GB", "red-snow-abc")
@@ -226,7 +260,8 @@ func TestDICreateBody(t *testing.T) {
 	}
 	for _, want := range []string{"--enable-auto-tool-choice", "glm47", "--reasoning-parser", "glm45", "enable_thinking",
 		`--override-generation-config {"presence_penalty":1.5}`,
-		`--speculative-config {"method":"dflash","model":"Owner/Draft","num_speculative_tokens":8}`} {
+		`--speculative-config {"method":"dflash","model":"Owner/Draft","num_speculative_tokens":8}`,
+		"--gpu-memory-utilization 0.9"} {
 		if !contains(joined, want) {
 			t.Errorf("extra_args missing %q: %v", want, ea)
 		}
@@ -248,16 +283,16 @@ func TestDashboardStatus(t *testing.T) {
 	if dashboardStatus(nil) != "scaled-to-zero" {
 		t.Error("nil should be scaled-to-zero")
 	}
-	if dashboardStatus(&diDeployment{Status: "stopped"}) != "scaled-to-zero" {
+	if dashboardStatus(&deployment{Status: "stopped"}) != "scaled-to-zero" {
 		t.Error("stopped should map to scaled-to-zero")
 	}
-	if dashboardStatus(&diDeployment{Status: "running"}) != "running" {
+	if dashboardStatus(&deployment{Status: "running"}) != "running" {
 		t.Error("running mismatch")
 	}
-	if dashboardStatus(&diDeployment{Status: "failed"}) != "failed" {
+	if dashboardStatus(&deployment{Status: "failed"}) != "failed" {
 		t.Error("failed mismatch")
 	}
-	if dashboardStatus(&diDeployment{Status: "downloading"}) != "downloading" {
+	if dashboardStatus(&deployment{Status: "downloading"}) != "downloading" {
 		t.Error("downloading mismatch")
 	}
 }
@@ -318,7 +353,7 @@ func TestShouldStop(t *testing.T) {
 }
 
 func TestMatchesModel(t *testing.T) {
-	m := &Model{ID: "flash", DeployID: "DEP1", DeepInfraName: "Pandoks/flash"}
+	m := &Model{ID: "flash", DeployID: "DEP1", DeployName: "Pandoks/flash"}
 	// Exact deploy id.
 	if !(&diDeployment{DeployID: "DEP1", ModelName: "Pandoks/flash", Status: "running"}).matchesModel(m) {
 		t.Error("exact deploy id should match")
@@ -396,7 +431,7 @@ func TestRankGPUs(t *testing.T) {
 // fail reason, as with "no capacity for 1xB300-270GB right now, try again later".
 func TestStartFailed(t *testing.T) {
 	started := time.Date(2026, 11, 6, 19, 50, 0, 0, time.UTC).Unix()
-	failed := diDeployment{Status: "stopped", FailReason: "no capacity for 1xB300-270GB right now, try again later", UpdatedAt: "2026-11-06T19:56:00+00:00"}
+	failed := (&diDeployment{Status: "stopped", FailReason: "no capacity for 1xB300-270GB right now, try again later", UpdatedAt: "2026-11-06T19:56:00+00:00"}).toDeployment()
 	if !failed.startFailed(started) {
 		t.Error("stopped with a fail reason after the start should count as a failed start")
 	}
@@ -406,11 +441,11 @@ func TestStartFailed(t *testing.T) {
 	if failed.startFailed(started + 3600) {
 		t.Error("a fail reason from before the start is stale")
 	}
-	idle := diDeployment{Status: "stopped", UpdatedAt: "2026-11-06T19:56:00+00:00"}
+	idle := (&diDeployment{Status: "stopped", UpdatedAt: "2026-11-06T19:56:00+00:00"}).toDeployment()
 	if idle.startFailed(started) {
 		t.Error("stopped without a fail reason is a normal stop")
 	}
-	starting := failed
+	starting := *failed
 	starting.Status = "deploying"
 	if starting.startFailed(started) {
 		t.Error("a deployment still starting has not failed")
@@ -419,11 +454,12 @@ func TestStartFailed(t *testing.T) {
 
 func TestNeedsRedeploy(t *testing.T) {
 	old := &Model{ID: "m", HFRepo: "O/M", GPUs: []string{"1xH200-141GB", "2xA100-80GB"}, Context: 1024,
-		GenerationConfig: map[string]any{"presence_penalty": 1.5}, DeployID: "D1", GPU: "1xH200-141GB"}
+		GenerationConfig: map[string]any{"presence_penalty": 1.5}, DeployID: "D1", GPU: "1xH200-141GB",
+		Endpoint: "https://old.example", EndpointKey: "secret-key"}
 	old.normalize()
 	edit := func(change func(*Model)) *Model {
 		m := *old
-		m.DeployID, m.GPU = "", ""
+		m.DeployID, m.GPU, m.Endpoint, m.EndpointKey = "", "", "", ""
 		m.GenerationConfig = map[string]any{"presence_penalty": 1.5}
 		change(&m)
 		return &m
@@ -443,6 +479,12 @@ func TestNeedsRedeploy(t *testing.T) {
 		{"context", func(m *Model) { m.Context = 2048 }, true},
 		{"sampling", func(m *Model) { m.GenerationConfig = map[string]any{"presence_penalty": 1.0} }, true},
 		{"repo", func(m *Model) { m.HFRepo = "O/Other" }, true},
+		{"provider", func(m *Model) { m.Provider = providerRunPod }, true},
+		{"runtime", func(m *Model) { m.Runtime = runtimeSGLang }, true},
+		{"image", func(m *Model) { m.Image = "custom/image:1" }, true},
+		{"extra_args", func(m *Model) { m.ExtraArgs = []string{"--flag"} }, true},
+		{"disk_gb", func(m *Model) { m.DiskGB = 250 }, true},
+		{"volume", func(m *Model) { m.Volume = "vol-1" }, true},
 	}
 	for _, c := range cases {
 		if got := edit(c.change).needsRedeploy(old); got != c.want {
@@ -672,7 +714,7 @@ func TestMaxInputTokens(t *testing.T) {
 	}
 	for _, c := range cases {
 		r := &executorRequest{ExecutorRequest: pluginapi.ExecutorRequest{Model: "m", SourceFormat: c.format, Payload: c.body}}
-		_, _, _, _, errResp := prepareUpstream(r)
+		_, _, _, _, _, errResp := prepareUpstream(r)
 		var env pluginabi.Envelope
 		_ = json.Unmarshal(errResp, &env)
 		e := env.Error
@@ -687,5 +729,177 @@ func TestMaxInputTokens(t *testing.T) {
 		if e == nil || e.HTTPStatus != 400 || !regexp.MustCompile(want).MatchString(e.Message) {
 			t.Errorf("%s: got %+v, want 400 matching %s", c.name, e, want)
 		}
+	}
+}
+
+func TestLegacyMigrationAndCredentials(t *testing.T) {
+	dir := t.TempDir()
+	newState := filepath.Join(dir, "gpu-autoscale-state.json")
+	legacyState := filepath.Join(dir, "deepinfra-autoscale-state.json")
+	legacyKey := filepath.Join(dir, "deepinfra-autoscale.key")
+
+	legacyJSON := `[{"id":"red-snow","hf_repo":"Pandoks/Model","gpus":["1xH200-141GB"],"context":131072,"deploy_id":"D1","deepinfra_name":"Pandoks/red-snow-1","gpu":"1xH200-141GB"}]`
+	if err := os.WriteFile(legacyState, []byte(legacyJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacyKey, []byte("legacy-di-key\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	origDir, origVals := snapshotCredentials()
+	t.Cleanup(func() { restoreCredentials(origDir, origVals) })
+
+	s := newTestStore(t)
+	s.load(newState)
+	m, ok := s.get("red-snow")
+	if !ok {
+		t.Fatal("legacy state model not loaded")
+	}
+	if m.Provider != providerDeepInfra || m.DeployName != "Pandoks/red-snow-1" || m.DeployID != "D1" {
+		t.Fatalf("migrated model wrong: %+v", m)
+	}
+
+	// Saving writes the new state file with deploy_name and leaves the legacy file untouched.
+	m.DisplayName = "Renamed"
+	if err := s.update(m); err != nil {
+		t.Fatal(err)
+	}
+	newRaw, err := os.ReadFile(newState)
+	if err != nil {
+		t.Fatalf("new state file not written: %v", err)
+	}
+	if !strings.Contains(string(newRaw), `"deploy_name": "Pandoks/red-snow-1"`) || strings.Contains(string(newRaw), "deepinfra_name") {
+		t.Errorf("new state JSON should use deploy_name: %s", newRaw)
+	}
+	legacyAfter, _ := os.ReadFile(legacyState)
+	if string(legacyAfter) != legacyJSON {
+		t.Error("legacy state file was modified")
+	}
+
+	// Legacy DeepInfra key fallback loads when new key file is absent.
+	loadCredentials(newState)
+	if got := providerCredential(providerDeepInfra); got != "legacy-di-key" {
+		t.Fatalf("legacy key=%q want legacy-di-key", got)
+	}
+
+	// Build a valid multi-line Nebius service-account credentials JSON so strict provider validation passes too.
+	privKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(privKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
+	nebiusCredBytes, _ := json.MarshalIndent(map[string]any{
+		"subject-credentials": map[string]string{
+			"alg":         "RS256",
+			"private-key": string(pemBytes),
+			"kid":         "publickey-test123",
+			"iss":         "serviceaccount-test123",
+			"sub":         "serviceaccount-test123",
+		},
+	}, "", "  ")
+	nebiusCred := string(nebiusCredBytes)
+	nebiusBody, _ := json.Marshal(map[string]string{"provider": providerNebius, "api_key": nebiusCred})
+
+	// Saving via PUT api-key writes 0600 per-provider new files and leaves legacy key untouched.
+	cases := []struct {
+		body     string
+		wantCode int
+		prov     string
+		wantVal  string
+	}{
+		{`{"api_key":"di-new-key"}`, http.StatusOK, providerDeepInfra, "di-new-key"},
+		{`{"provider":"runpod","api_key":"rp-key-123"}`, http.StatusOK, providerRunPod, "rp-key-123"},
+		{string(nebiusBody), http.StatusOK, providerNebius, nebiusCred},
+		{`{"provider":"nebius","api_key":"not json"}`, http.StatusBadRequest, "", ""},
+		{`{"provider":"runpod","api_key":"bad key"}`, http.StatusBadRequest, "", ""},
+		{`{"provider":"unknown","api_key":"abc"}`, http.StatusBadRequest, "", ""},
+	}
+	for _, c := range cases {
+		resp := setAPIKeyResponse([]byte(c.body))
+		if resp.StatusCode != c.wantCode {
+			t.Errorf("PUT api-key %s: status=%d want %d (%s)", c.body, resp.StatusCode, c.wantCode, resp.Body)
+			continue
+		}
+		if c.wantCode != http.StatusOK {
+			continue
+		}
+		keyPath := credentialPath(dir, c.prov)
+		info, err := os.Stat(keyPath)
+		if err != nil {
+			t.Fatalf("key file missing for %s: %v", c.prov, err)
+		}
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Errorf("%s key file perm=%o want 0600", c.prov, perm)
+		}
+		if got := providerCredential(c.prov); got != c.wantVal {
+			t.Errorf("%s credential=%q want %q", c.prov, got, c.wantVal)
+		}
+	}
+
+	legacyKeyAfter, _ := os.ReadFile(legacyKey)
+	if strings.TrimSpace(string(legacyKeyAfter)) != "legacy-di-key" {
+		t.Error("legacy key file was modified")
+	}
+
+	// Reloading prefers the new gpu-autoscale-deepinfra.key over legacy deepinfra-autoscale.key.
+	loadCredentials(newState)
+	if got := providerCredential(providerDeepInfra); got != "di-new-key" {
+		t.Errorf("reloaded deepinfra key=%q want di-new-key", got)
+	}
+	if got := providerCredential(providerRunPod); got != "rp-key-123" {
+		t.Errorf("reloaded runpod key=%q want rp-key-123", got)
+	}
+}
+
+func TestEndpointKeyAbsentFromManagementResponses(t *testing.T) {
+	origStore := modelStore
+	origDir, origVals := snapshotCredentials()
+	t.Cleanup(func() {
+		modelStore = origStore
+		restoreCredentials(origDir, origVals)
+	})
+
+	s := newTestStore(t)
+	s.idLocks = map[string]*sync.Mutex{}
+	modelStore = s
+	loadCredentials(s.path)
+
+	const injectedSecret = "injected-client-secret-should-be-dropped"
+	const storedSecret = "super-secret-endpoint-bearer-token-999"
+
+	addBody := `{"id":"rp-m","provider":"runpod","hf_repo":"O/M","gpus":["1xNVIDIA B300 SXM6 AC"],"context":32768,"disk_gb":300,"endpoint_key":"` + injectedSecret + `","deploy_id":"evil-id"}`
+	addResp := addModelResponse([]byte(addBody))
+	if addResp.StatusCode != http.StatusOK {
+		t.Fatalf("add failed: %d %s", addResp.StatusCode, addResp.Body)
+	}
+	if strings.Contains(string(addResp.Body), injectedSecret) || strings.Contains(string(addResp.Body), "endpoint_key") || strings.Contains(string(addResp.Body), "evil-id") {
+		t.Fatalf("add leaked or accepted linkage fields: %s", addResp.Body)
+	}
+
+	// Record linkage including endpoint_key as autoscale does before create.
+	s.setDeployment("rp-m", "pod-1", "rp-m-abc", "1xNVIDIA B300 SXM6 AC", "https://pod-1-8000.proxy.runpod.net", storedSecret)
+
+	// GET /models must never include endpoint_key.
+	listResp := listModelsResponse("")
+	if strings.Contains(string(listResp.Body), storedSecret) || strings.Contains(string(listResp.Body), "endpoint_key") {
+		t.Fatalf("GET models leaked endpoint_key: %s", listResp.Body)
+	}
+
+	// PUT /models (non-redeploy edit) must preserve endpoint_key on disk while stripping it from response.
+	editBody := `{"id":"rp-m","provider":"runpod","display_name":"Edited","hf_repo":"O/M","gpus":["1xNVIDIA B300 SXM6 AC"],"context":32768,"disk_gb":300,"endpoint_key":"` + injectedSecret + `"}`
+	editResp := updateModelResponse("", []byte(editBody))
+	if editResp.StatusCode != http.StatusOK {
+		t.Fatalf("edit failed: %d %s", editResp.StatusCode, editResp.Body)
+	}
+	if strings.Contains(string(editResp.Body), storedSecret) || strings.Contains(string(editResp.Body), injectedSecret) || strings.Contains(string(editResp.Body), "endpoint_key") {
+		t.Fatalf("PUT models leaked endpoint_key: %s", editResp.Body)
+	}
+	got, _ := s.get("rp-m")
+	if got.EndpointKey != storedSecret {
+		t.Errorf("stored endpoint_key=%q want %q preserved across non-redeploy edit", got.EndpointKey, storedSecret)
 	}
 }

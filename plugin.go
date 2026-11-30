@@ -25,7 +25,7 @@ func dispatch(method string, req []byte) (out []byte) {
 	case pluginabi.MethodModelStatic:
 		return handleModelStatic()
 	case pluginabi.MethodModelForAuth:
-		return envelope(pluginapi.ModelResponse{Provider: "deepinfra"}, nil)
+		return envelope(pluginapi.ModelResponse{Provider: pluginID}, nil)
 
 	case pluginabi.MethodModelRoute:
 		return handleModelRoute(req)
@@ -58,8 +58,6 @@ func dispatch(method string, req []byte) (out []byte) {
 	return errorEnvelope("unknown_method", fmt.Sprintf("unknown method %q", method))
 }
 
-// handleLifecycle processes register/reconfigure: parse delivered config, (re)load the model
-// state file, and start the autoscaler. Both methods return the same registration.
 func handleLifecycle(req []byte) []byte {
 	var life struct {
 		ConfigYAML    []byte `json:"config_yaml"`
@@ -68,7 +66,10 @@ func handleLifecycle(req []byte) []byte {
 	_ = json.Unmarshal(req, &life)
 	cfg := applyConfigYAML(life.ConfigYAML)
 	modelStore.load(cfg.StateFile)
-	loadAPIKey(cfg.StateFile)
+	loadCredentials(cfg.StateFile)
+	for _, p := range allProviders() {
+		p.resetCache()
+	}
 	startAutoscaler()
 	return envelope(registration(), nil)
 }
@@ -121,12 +122,11 @@ func envelope(result any, err error) []byte {
 	return out
 }
 
-// handleModelStatic returns the current managed model set for /v1/models.
 func handleModelStatic() []byte {
 	models := modelStore.list()
 	infos := make([]pluginapi.ModelInfo, 0, len(models))
 	for _, m := range models {
 		infos = append(infos, m.toModelInfo())
 	}
-	return envelope(pluginapi.ModelResponse{Provider: "deepinfra", Models: infos}, nil)
+	return envelope(pluginapi.ModelResponse{Provider: pluginID, Models: infos}, nil)
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,8 +14,9 @@ import (
 // pluginConfig is the plugin's own config block under plugins.configs.gpu-autoscale,
 // delivered as base64 YAML in every plugin.register / plugin.reconfigure call.
 type pluginConfig struct {
-	IdleMinutes int    `yaml:"idle-minutes"`
-	StateFile   string `yaml:"state-file"`
+	IdleMinutes     int    `yaml:"idle-minutes"`
+	StateFile       string `yaml:"state-file"`
+	NebiusProjectID string `yaml:"nebius-project-id"`
 }
 
 const defaultIdleMinutes = 30
@@ -34,9 +36,11 @@ func applyConfigYAML(yamlBytes []byte) pluginConfig {
 	if cfg.IdleMinutes <= 0 {
 		cfg.IdleMinutes = defaultIdleMinutes
 	}
+	cfg.StateFile = strings.TrimSpace(cfg.StateFile)
 	if cfg.StateFile == "" {
 		cfg.StateFile = defaultStateFile()
 	}
+	cfg.NebiusProjectID = strings.TrimSpace(cfg.NebiusProjectID)
 
 	configMu.Lock()
 	configCache = cfg
@@ -50,45 +54,74 @@ func getConfig() pluginConfig {
 	return configCache
 }
 
-// The DeepInfra API key is entered on the plugin page and kept in its own 0600 file next to the
-// state file, not in config.yaml: CPA config fields render as plain text.
+// Provider credentials are entered on the plugin page and kept in per-provider 0600 files next to
+// the state file, not in config.yaml: CPA config fields render as plain text.
 var (
-	keyMu   sync.RWMutex
-	keyPath string
-	keyVal  string
+	credMu   sync.RWMutex
+	credDir  string
+	credVals = map[string]string{}
 )
 
-func apiKey() string {
-	keyMu.RLock()
-	defer keyMu.RUnlock()
-	return keyVal
+func providerCredential(providerID string) string {
+	credMu.RLock()
+	defer credMu.RUnlock()
+	return credVals[providerID]
 }
 
-// loadAPIKey reads the key file beside stateFile. A missing file means no key yet.
-func loadAPIKey(stateFile string) {
-	path := filepath.Join(filepath.Dir(stateFile), "deepinfra-autoscale.key")
-	data, _ := os.ReadFile(path)
-	keyMu.Lock()
-	keyPath, keyVal = path, strings.TrimSpace(string(data))
-	keyMu.Unlock()
+func credentialPath(dir, providerID string) string {
+	return filepath.Join(dir, "gpu-autoscale-"+providerID+".key")
 }
 
-// saveAPIKey persists a new key atomically and makes it live.
-func saveAPIKey(key string) error {
-	keyMu.Lock()
-	defer keyMu.Unlock()
-	if err := os.MkdirAll(filepath.Dir(keyPath), 0o755); err != nil {
+// loadCredentials reads each registered provider's key file beside stateFile. For DeepInfra, a
+// missing new file falls back to the legacy deepinfra-autoscale.key in the same directory.
+func loadCredentials(stateFile string) {
+	dir := filepath.Dir(stateFile)
+	vals := map[string]string{}
+	for _, p := range allProviders() {
+		id := p.id()
+		data, err := os.ReadFile(credentialPath(dir, id))
+		if err != nil && errors.Is(err, os.ErrNotExist) && id == providerDeepInfra {
+			data, err = os.ReadFile(filepath.Join(dir, "deepinfra-autoscale.key"))
+		}
+		if err == nil {
+			vals[id] = strings.TrimSpace(string(data))
+		}
+	}
+	credMu.Lock()
+	credDir, credVals = dir, vals
+	credMu.Unlock()
+}
+
+// saveProviderCredential persists a provider credential atomically to its new-name 0600 file and
+// resets that provider's caches.
+func saveProviderCredential(providerID, value string) error {
+	credMu.Lock()
+	dir := credDir
+	if dir == "" {
+		dir = filepath.Dir(getConfig().StateFile)
+	}
+	path := credentialPath(dir, providerID)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		credMu.Unlock()
 		return fmt.Errorf("mkdir key dir: %w", err)
 	}
-	tmp := keyPath + ".tmp"
-	if err := os.WriteFile(tmp, []byte(key+"\n"), 0o600); err != nil {
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(value+"\n"), 0o600); err != nil {
+		credMu.Unlock()
 		return fmt.Errorf("write key: %w", err)
 	}
-	if err := os.Rename(tmp, keyPath); err != nil {
+	if err := os.Rename(tmp, path); err != nil {
+		credMu.Unlock()
 		return fmt.Errorf("rename key: %w", err)
 	}
-	keyVal = key
-	resetGPUCache()
+	if credVals == nil {
+		credVals = map[string]string{}
+	}
+	credVals[providerID] = value
+	credMu.Unlock()
+	if p, ok := getProvider(providerID); ok {
+		p.resetCache()
+	}
 	return nil
 }
 
@@ -96,7 +129,7 @@ func saveAPIKey(key string) error {
 func defaultStateFile() string {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
-		return "deepinfra-autoscale-state.json"
+		return "gpu-autoscale-state.json"
 	}
-	return filepath.Join(home, ".cli-proxy-api", "deepinfra-autoscale-state.json")
+	return filepath.Join(home, ".cli-proxy-api", "gpu-autoscale-state.json")
 }
