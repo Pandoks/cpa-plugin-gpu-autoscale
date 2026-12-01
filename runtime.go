@@ -160,8 +160,9 @@ type readinessEntry struct {
 }
 
 type readinessCache struct {
-	mu      sync.Mutex
-	entries map[string]readinessEntry
+	mu         sync.Mutex
+	generation uint64
+	entries    map[string]readinessEntry
 }
 
 func (c *readinessCache) isReady(deployID string) bool {
@@ -183,27 +184,32 @@ func (c *readinessCache) check(do httpDoFunc, deployID, endpoint, endpointKey st
 			return entry.ready
 		}
 	}
+	generation := c.generation
 	c.mu.Unlock()
 
 	ready := probeReady(do, endpoint, endpointKey)
 
 	c.mu.Lock()
-	if c.entries == nil {
-		c.entries = map[string]readinessEntry{}
+	if c.generation == generation {
+		if c.entries == nil {
+			c.entries = map[string]readinessEntry{}
+		}
+		c.entries[deployID] = readinessEntry{ready: ready, at: time.Now()}
 	}
-	c.entries[deployID] = readinessEntry{ready: ready, at: time.Now()}
 	c.mu.Unlock()
 	return ready
 }
 
 func (c *readinessCache) drop(deployID string) {
 	c.mu.Lock()
+	c.generation++
 	delete(c.entries, deployID)
 	c.mu.Unlock()
 }
 
 func (c *readinessCache) reset() {
 	c.mu.Lock()
+	c.generation++
 	clear(c.entries)
 	c.mu.Unlock()
 }

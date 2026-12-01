@@ -2,7 +2,6 @@ package main
 
 import (
 	"cmp"
-	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -101,12 +100,12 @@ func (p *runPodProvider) resetCache() {
 }
 
 // Empty callback id keeps endpoint keys in pod commands out of CPA request logs.
-func (p *runPodProvider) doJSON(method, endpointPath string, reqBody, out any) error {
+func (p *runPodProvider) doJSON(method, endpointPath string, body, out any) error {
 	headers, err := bearerAuthHeader(p)
 	if err != nil {
 		return err
 	}
-	return doJSON(p.do, providerRunPod, "", method, p.baseURL+endpointPath, headers, reqBody, out)
+	return doJSON(p.do, providerRunPod, "", method, p.baseURL+endpointPath, headers, body, out)
 }
 
 func (p *runPodProvider) deploymentFromPod(m *Model, pod *runPodPod, probe bool) *deployment {
@@ -355,11 +354,7 @@ func (p *runPodProvider) create(_ string, m *Model, gpu string) (*deployment, er
 
 	var pod runPodPod
 	if err := p.doJSON("POST", "/pods", payload, &pod); err != nil {
-		var httpErr *providerHTTPError
-		if errors.As(err, &httpErr) && (httpErr.status < 400 || httpErr.status >= 500) {
-			return nil, errors.New(err.Error())
-		}
-		return nil, err
+		return nil, classifyCreateError(err)
 	}
 
 	dep := p.deploymentFromPod(m, &pod, false)
@@ -373,29 +368,17 @@ func (p *runPodProvider) create(_ string, m *Model, gpu string) (*deployment, er
 }
 
 func (p *runPodProvider) podAction(podID, action string) error {
-	if providerCredential(providerRunPod) == "" {
-		return missingCredentialError(p)
-	}
 	p.ready.drop(podID)
 
 	err := p.doJSON("POST", "/pods/"+url.PathEscape(podID)+"/action", map[string]string{"action": action}, nil)
 	if err == nil || action != "start" {
 		return err
 	}
-
-	var httpErr *providerHTTPError
-	if !errors.As(err, &httpErr) {
-		return &startDispositionError{err: err, target: errKeepDeployment}
-	}
-	switch {
-	case httpErr.status == http.StatusBadRequest:
+	if isHTTPStatus(err, http.StatusBadRequest) {
 		// A 400 on start means another tenant took the stopped pod's host GPUs.
 		return &startDispositionError{err: err, target: errReplace}
-	case httpErr.status == http.StatusConflict || httpErr.status == http.StatusTooManyRequests || httpErr.status >= http.StatusInternalServerError:
-		return &startDispositionError{err: err, target: errKeepDeployment}
-	default:
-		return err
 	}
+	return classifyStartError(err)
 }
 
 func (p *runPodProvider) start(_ string, _ *Model, dep *deployment) error {
@@ -411,9 +394,6 @@ func (p *runPodProvider) stop(callbackID string, m *Model, dep *deployment) erro
 }
 
 func (p *runPodProvider) remove(_ string, _ *Model, deployID string) error {
-	if providerCredential(providerRunPod) == "" {
-		return missingCredentialError(p)
-	}
 	p.ready.drop(deployID)
 
 	err := p.doJSON("DELETE", "/pods/"+url.PathEscape(deployID), nil, nil)

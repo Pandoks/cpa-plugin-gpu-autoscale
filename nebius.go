@@ -250,7 +250,7 @@ func (p *nebiusProvider) bearerToken(failedToken string) (string, error) {
 	}.Encode()
 	headers := map[string][]string{"Content-Type": {"application/x-www-form-urlencoded"}}
 
-	// Empty callback id keeps signed JWTs and access tokens out of CPA request logs.
+	// Empty callback id keeps the token-exchange body and response out of CPA request logs.
 	resp, err := p.do(context.Background(), "", "POST", p.tokenURL, headers, []byte(form))
 	if err != nil {
 		return "", err
@@ -281,22 +281,22 @@ func (p *nebiusProvider) bearerToken(failedToken string) (string, error) {
 	return p.accessToken, nil
 }
 
-// Empty callback id keeps authToken and IAM tokens out of CPA request logs.
-func (p *nebiusProvider) doJSON(method, endpointPath string, reqBody, out any) error {
+// Empty callback id keeps request bodies carrying the endpoint auth token, and the token-exchange body and response, out of CPA request logs.
+func (p *nebiusProvider) doJSON(method, endpointPath string, body, out any) error {
 	token, err := p.bearerToken("")
 	if err != nil {
 		return err
 	}
 
 	headers := map[string][]string{"Authorization": {"Bearer " + token}}
-	err = doJSON(p.do, providerNebius, "", method, p.baseURL+endpointPath, headers, reqBody, out)
+	err = doJSON(p.do, providerNebius, "", method, p.baseURL+endpointPath, headers, body, out)
 	if isHTTPStatus(err, http.StatusUnauthorized) {
 		token, err = p.bearerToken(token)
 		if err != nil {
 			return err
 		}
 		headers = map[string][]string{"Authorization": {"Bearer " + token}}
-		err = doJSON(p.do, providerNebius, "", method, p.baseURL+endpointPath, headers, reqBody, out)
+		err = doJSON(p.do, providerNebius, "", method, p.baseURL+endpointPath, headers, body, out)
 	}
 
 	var httpErr *providerHTTPError
@@ -316,8 +316,8 @@ type nebiusServiceError struct {
 			Region    string `json:"region"`
 		} `json:"violations"`
 	} `json:"quotaFailure"`
-	OperationConflict json.RawMessage `json:"operationConflict"`
-	BadResourceState  json.RawMessage `json:"badResourceState"`
+	OperationConflict *struct{} `json:"operationConflict"`
+	BadResourceState  *struct{} `json:"badResourceState"`
 }
 
 type nebiusRPCStatus struct {
@@ -356,9 +356,6 @@ func formatNebiusQuota(serviceError *nebiusServiceError) string {
 }
 
 func formatNebiusStatus(status *nebiusRPCStatus) string {
-	if status == nil {
-		return ""
-	}
 	var parts []string
 	if message := strings.TrimSpace(status.Message); message != "" {
 		parts = append(parts, message)
@@ -385,17 +382,13 @@ func nebiusError(status int, body []byte) error {
 
 func nebiusOperationError(status *nebiusRPCStatus) error {
 	message := cmp.Or(formatNebiusStatus(status), fmt.Sprintf("operation failed with code %d", status.Code))
-	return providerError(providerNebius, http.StatusOK, []byte(message))
+	return fmt.Errorf("nebius: %s", truncate(message, 300))
 }
 
 func isNebiusKeepStartStatus(status *nebiusRPCStatus) bool {
-	if status == nil {
-		return false
-	}
 	return slices.ContainsFunc(status.Details, func(detail nebiusServiceError) bool {
 		return detail.Code == "OperationConflict" || detail.Code == "BadResourceState" ||
-			(len(detail.OperationConflict) > 0 && string(detail.OperationConflict) != "null") ||
-			(len(detail.BadResourceState) > 0 && string(detail.BadResourceState) != "null")
+			detail.OperationConflict != nil || detail.BadResourceState != nil
 	})
 }
 
@@ -598,13 +591,9 @@ func (p *nebiusProvider) create(_ string, m *Model, gpu string) (*deployment, er
 		return nil, err
 	}
 
-	gpuRest, gpuCount, err := parseGPU(gpu)
+	platform, preset, gpuCount, err := parseNebiusGPU(gpu)
 	if err != nil {
 		return nil, err
-	}
-	platform, preset, ok := strings.Cut(gpuRest, "/")
-	if !ok || platform == "" || preset == "" {
-		return nil, fmt.Errorf("invalid Nebius gpu %q (expected <count>x<platform>/<preset>)", gpu)
 	}
 
 	cacheDir := ""
@@ -668,14 +657,10 @@ func (p *nebiusProvider) create(_ string, m *Model, gpu string) (*deployment, er
 
 	var operation nebiusOperation
 	if err := p.doJSON("POST", "/ai/v1/endpoints", payload, &operation); err != nil {
-		var httpErr *providerHTTPError
-		if errors.As(err, &httpErr) && (httpErr.status < 400 || httpErr.status >= 500) {
-			return nil, errors.New(err.Error())
-		}
-		return nil, err
+		return nil, classifyCreateError(err)
 	}
 	if operation.Status != nil && operation.Status.Code != 0 {
-		return nil, errors.New(nebiusOperationError(operation.Status).Error())
+		return nil, nebiusOperationError(operation.Status)
 	}
 	if operation.ResourceID == "" {
 		return nil, errors.New("decode Nebius create endpoint operation: missing resourceId")
@@ -691,9 +676,6 @@ func (p *nebiusProvider) create(_ string, m *Model, gpu string) (*deployment, er
 }
 
 func (p *nebiusProvider) endpointAction(endpointID, action string) error {
-	if providerCredential(providerNebius) == "" {
-		return missingCredentialError(p)
-	}
 	p.ready.drop(endpointID)
 
 	var operation nebiusOperation
@@ -703,17 +685,13 @@ func (p *nebiusProvider) endpointAction(endpointID, action string) error {
 			return err
 		}
 		var httpErr *providerHTTPError
-		if !errors.As(err, &httpErr) {
-			return &startDispositionError{err: err, target: errKeepDeployment}
+		if errors.As(err, &httpErr) {
+			var rpcStatus nebiusRPCStatus
+			if json.Unmarshal(httpErr.body, &rpcStatus) == nil && isNebiusKeepStartStatus(&rpcStatus) {
+				return &startDispositionError{err: err, target: errKeepDeployment}
+			}
 		}
-		if httpErr.status == http.StatusConflict || httpErr.status == http.StatusTooManyRequests || httpErr.status >= http.StatusInternalServerError {
-			return &startDispositionError{err: err, target: errKeepDeployment}
-		}
-		var rpcStatus nebiusRPCStatus
-		if json.Unmarshal(httpErr.body, &rpcStatus) == nil && isNebiusKeepStartStatus(&rpcStatus) {
-			return &startDispositionError{err: err, target: errKeepDeployment}
-		}
-		return err
+		return classifyStartError(err)
 	}
 	if operation.Status != nil && operation.Status.Code != 0 {
 		operationErr := nebiusOperationError(operation.Status)
@@ -734,9 +712,6 @@ func (p *nebiusProvider) stop(_ string, _ *Model, dep *deployment) error {
 }
 
 func (p *nebiusProvider) remove(_ string, _ *Model, deployID string) error {
-	if providerCredential(providerNebius) == "" {
-		return missingCredentialError(p)
-	}
 	p.ready.drop(deployID)
 
 	var operation nebiusOperation

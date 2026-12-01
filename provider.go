@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/http"
 	"regexp"
 	"slices"
 	"strconv"
@@ -147,6 +148,26 @@ func isHTTPStatus(err error, status int) bool {
 	return errors.As(err, &httpErr) && httpErr.status == status
 }
 
+// Strip providerHTTPError on non-4xx create failures so createOn treats them as unknown outcomes.
+func classifyCreateError(err error) error {
+	var httpErr *providerHTTPError
+	if errors.As(err, &httpErr) && (httpErr.status < 400 || httpErr.status >= 500) {
+		return errors.New(err.Error())
+	}
+	return err
+}
+
+func classifyStartError(err error) error {
+	var httpErr *providerHTTPError
+	if !errors.As(err, &httpErr) ||
+		httpErr.status == http.StatusConflict ||
+		httpErr.status == http.StatusTooManyRequests ||
+		httpErr.status >= http.StatusInternalServerError {
+		return &startDispositionError{err: err, target: errKeepDeployment}
+	}
+	return err
+}
+
 func missingCredentialError(p provider) error {
 	return fmt.Errorf("%s API key not configured", p.label())
 }
@@ -159,11 +180,11 @@ func bearerAuthHeader(p provider) (map[string][]string, error) {
 	return map[string][]string{"Authorization": {"Bearer " + key}}, nil
 }
 
-func doJSON(do httpDoFunc, providerID, callbackID, method, rawURL string, headers map[string][]string, reqBody, out any) error {
+func doJSON(do httpDoFunc, providerID, callbackID, method, rawURL string, headers map[string][]string, body, out any) error {
 	var raw []byte
-	if reqBody != nil {
+	if body != nil {
 		var err error
-		raw, err = json.Marshal(reqBody)
+		raw, err = json.Marshal(body)
 		if err != nil {
 			return fmt.Errorf("marshal %s request: %w", providerID, err)
 		}

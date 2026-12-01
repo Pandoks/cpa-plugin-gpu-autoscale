@@ -50,12 +50,13 @@ func (p *deepInfraProvider) resetCache() {
 	p.gpuMu.Unlock()
 }
 
-func (p *deepInfraProvider) doJSON(callbackID, method, endpointPath string, reqBody, out any) error {
+func (p *deepInfraProvider) doJSON(callbackID, method, endpointPath string, body, out any) error {
 	headers, err := bearerAuthHeader(p)
 	if err != nil {
 		return err
 	}
-	return doJSON(p.do, providerDeepInfra, callbackID, method, p.baseURL+endpointPath, headers, reqBody, out)
+	headers["Content-Type"] = []string{"application/json"}
+	return doJSON(p.do, providerDeepInfra, callbackID, method, p.baseURL+endpointPath, headers, body, out)
 }
 
 type diDeployment struct {

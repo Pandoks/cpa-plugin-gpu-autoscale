@@ -108,7 +108,9 @@ func transition(callbackID string, p provider, m *Model, dep *deployment, now in
 			if now-since < createGracePeriod {
 				return "deploying", nil
 			}
-			modelStore.clearCreateUncertain(m.ID)
+			if modelStore.gpuFailedAt(m.ID, m.GPU) < since {
+				modelStore.markGPUFailed(m.ID, m.GPU, now)
+			}
 		}
 
 		gpus, err := availableGPUs(callbackID, p, m, now)

@@ -234,6 +234,11 @@ func listModelsResponse(cb string) pluginapi.ManagementResponse {
 			if dep.Endpoint != "" {
 				v.Endpoint = dep.Endpoint
 			}
+		} else if m.DeployID == "" && m.DeployName != "" {
+			since := modelStore.createUncertainAt(m.ID)
+			if since == 0 || time.Now().Unix()-since < createGracePeriod {
+				v.Status = "deploying"
+			}
 		}
 		views = append(views, v)
 	}

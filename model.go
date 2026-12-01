@@ -169,6 +169,13 @@ func (m *Model) validate() error {
 	if m.Volume != "" && strings.ContainsAny(m.Volume, " \t\r\n") {
 		return fmt.Errorf("invalid volume %q", m.Volume)
 	}
+	if providerID == providerNebius {
+		for _, gpu := range m.GPUs {
+			if _, _, _, err := parseNebiusGPU(gpu); err != nil {
+				return err
+			}
+		}
+	}
 
 	if runtime == runtimeSGLang {
 		if len(m.GenerationConfig) > 0 {
@@ -249,6 +256,18 @@ func parseGPU(s string) (gpu string, num int, err error) {
 		return "", 0, fmt.Errorf("invalid gpu count in %q", s)
 	}
 	return m[2], n, nil
+}
+
+func parseNebiusGPU(gpu string) (platform, preset string, count int, err error) {
+	rest, count, err := parseGPU(gpu)
+	if err != nil {
+		return "", "", 0, err
+	}
+	platform, preset, ok := strings.Cut(rest, "/")
+	if !ok || platform == "" || preset == "" {
+		return "", "", 0, fmt.Errorf("invalid Nebius gpu %q (expected <count>x<platform>/<preset>)", gpu)
+	}
+	return platform, preset, count, nil
 }
 
 type store struct {
@@ -496,9 +515,6 @@ func (s *store) markLastRunning(id string, now int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, ok := s.models[id]; ok {
-		if s.lastRunning == nil {
-			s.lastRunning = map[string]int64{}
-		}
 		s.lastRunning[id] = now
 	}
 }
@@ -520,9 +536,6 @@ func (s *store) markCreateUncertain(id string, now int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, ok := s.models[id]; ok {
-		if s.createUncertain == nil {
-			s.createUncertain = map[string]int64{}
-		}
 		s.createUncertain[id] = now
 	}
 }
@@ -549,6 +562,12 @@ func (s *store) markGPUFailed(id, gpu string, now int64) {
 		s.failedGPUs[id] = map[string]int64{}
 	}
 	s.failedGPUs[id][gpu] = now
+}
+
+func (s *store) gpuFailedAt(id, gpu string) int64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.failedGPUs[id][gpu]
 }
 
 func (s *store) recentlyFailed(id string, now int64) map[string]bool {

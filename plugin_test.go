@@ -63,7 +63,7 @@ func TestModelValidate(t *testing.T) {
 		{ID: "red-snow", HFRepo: "Owner/Model", GPUs: []string{"2xH200-141GB", "1xB300-270GB"}, Context: 1048576, LoopGuard: loopGuardOn, ExtraArgs: []string{"--enable-prefix-caching"}},
 		{ID: "rp-vllm", Provider: providerRunPod, HFRepo: "Owner/Model", GPUs: []string{"1xNVIDIA B300 SXM6 AC"}, Context: 131072, DiskGB: 300, GenerationConfig: map[string]any{"temperature": 0.7}},
 		{ID: "rp-sglang", Provider: providerRunPod, Runtime: runtimeSGLang, HFRepo: "Owner/Model", GPUs: []string{"2xNVIDIA B200"}, Context: 131072, DiskGB: 80, Volume: "vol-123", Image: "lmsysorg/sglang:v0.5.20-cu130", ExtraArgs: []string{"--disable-cuda-graph"}},
-		{ID: "neb-sglang", Provider: providerNebius, Runtime: runtimeSGLang, HFRepo: "Owner/Model", GPUs: []string{"1xB300"}, Context: 131072, DiskGB: 350, Volume: "fs-abc"},
+		{ID: "neb-sglang", Provider: providerNebius, Runtime: runtimeSGLang, HFRepo: "Owner/Model", GPUs: []string{"1xgpu-b300-sxm/1gpu-24vcpu-346gb"}, Context: 131072, DiskGB: 350, Volume: "fs-abc"},
 	}
 	for _, m := range good {
 		m.normalize()
@@ -102,10 +102,13 @@ func TestModelValidate(t *testing.T) {
 		{"deepinfra disk_gb", &Model{ID: "ok", Provider: providerDeepInfra, DiskGB: 200, HFRepo: "Owner/Model", GPUs: []string{"1xH200-141GB"}, Context: 1}},
 		{"deepinfra volume", &Model{ID: "ok", Provider: providerDeepInfra, Volume: "vol-1", HFRepo: "Owner/Model", GPUs: []string{"1xH200-141GB"}, Context: 1}},
 		{"runpod missing disk_gb", &Model{ID: "ok", Provider: providerRunPod, HFRepo: "Owner/Model", GPUs: []string{"1xNVIDIA B200"}, Context: 1}},
-		{"nebius negative disk_gb", &Model{ID: "ok", Provider: providerNebius, DiskGB: -10, HFRepo: "Owner/Model", GPUs: []string{"1xB300"}, Context: 1}},
+		{"nebius negative disk_gb", &Model{ID: "ok", Provider: providerNebius, DiskGB: -10, HFRepo: "Owner/Model", GPUs: []string{"1xgpu-b300-sxm/1gpu-24vcpu-346gb"}, Context: 1}},
 		{"invalid runtime", &Model{ID: "ok", Provider: providerRunPod, Runtime: "tgi", DiskGB: 100, HFRepo: "Owner/Model", GPUs: []string{"1xNVIDIA B200"}, Context: 1}},
 		{"sglang generation_config", &Model{ID: "ok", Provider: providerRunPod, Runtime: runtimeSGLang, DiskGB: 100, HFRepo: "Owner/Model", GPUs: []string{"1xNVIDIA B200"}, Context: 1, GenerationConfig: map[string]any{"temperature": 0.7}}},
-		{"sglang speculative_config", &Model{ID: "ok", Provider: providerNebius, Runtime: runtimeSGLang, DiskGB: 100, HFRepo: "Owner/Model", GPUs: []string{"1xB300"}, Context: 1, SpeculativeConfig: map[string]any{"method": "dflash"}}},
+		{"sglang speculative_config", &Model{ID: "ok", Provider: providerNebius, Runtime: runtimeSGLang, DiskGB: 100, HFRepo: "Owner/Model", GPUs: []string{"1xgpu-b300-sxm/1gpu-24vcpu-346gb"}, Context: 1, SpeculativeConfig: map[string]any{"method": "dflash"}}},
+		{"nebius gpu without preset", &Model{ID: "ok", Provider: providerNebius, DiskGB: 100, HFRepo: "Owner/Model", GPUs: []string{"1xgpu-b300-sxm"}, Context: 1}},
+		{"nebius gpu empty preset", &Model{ID: "ok", Provider: providerNebius, DiskGB: 100, HFRepo: "Owner/Model", GPUs: []string{"1xgpu-b300-sxm/"}, Context: 1}},
+		{"nebius gpu empty platform", &Model{ID: "ok", Provider: providerNebius, DiskGB: 100, HFRepo: "Owner/Model", GPUs: []string{"1x/1gpu-24vcpu-346gb"}, Context: 1}},
 		{"image with whitespace", &Model{ID: "ok", Provider: providerRunPod, DiskGB: 100, Image: "bad image", HFRepo: "Owner/Model", GPUs: []string{"1xNVIDIA B200"}, Context: 1}},
 	}
 	for _, c := range bad {
@@ -361,7 +364,7 @@ func TestShouldStop(t *testing.T) {
 	}
 }
 
-func TestMatchDIDeployment(t *testing.T) {
+func TestMatchDeepInfraDeployment(t *testing.T) {
 	all := []diDeployment{
 		{DeployID: "DEP1", ModelName: "Pandoks/flash", Status: "running"},
 		{DeployID: "DEP2", ModelName: "Pandoks/flash-tpc43r", Status: "deploying"},
@@ -440,7 +443,6 @@ func TestRankGPUs(t *testing.T) {
 	}
 	wanted := []string{"1xUnpriced-A", "2xH200-141GB", "1xB300-270GB", "1xRTXPRO6000-96GB", "1xH200-141GB", "2xA100-80GB", "1xUnpriced-B", "8xB200-180GB"}
 	got := rankGPUs(wanted, catalog, map[string]bool{"1xH200-141GB": true})
-	// Unavailable, recently failed and unknown GPUs drop out; equal prices keep wanted order; unknown price (0) ranks last.
 	want := []string{"1xRTXPRO6000-96GB", "2xA100-80GB", "2xH200-141GB", "1xUnpriced-A", "1xUnpriced-B"}
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Errorf("rankGPUs=%v want %v", got, want)
@@ -562,7 +564,6 @@ func TestClearFailedGPUs(t *testing.T) {
 	}
 }
 
-// Failed GPU starts survive GPU-list edits and clear when deployment settings change.
 func TestUpdateModelKeepsFailedGPUsUnlessSettingsChange(t *testing.T) {
 	orig := modelStore
 	t.Cleanup(func() { modelStore = orig })
