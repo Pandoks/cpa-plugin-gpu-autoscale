@@ -640,7 +640,7 @@
       return missingCredText(mp ? mp.id : pid || miss[1].toLowerCase());
     }
     if (/API key not configured/i.test(msg)) return missingCredText(pid || "deepinfra");
-    if (/already exists/.test(msg)) return "That model ID is taken; change it.";
+    if (/^(?:could not persist model: )?model .* already exists$/.test(msg)) return "That model ID is taken; change it.";
     var info = provErrInfo(msg, pid);
     if (info && info.kind === "project") return "No Nebius project ID; add in Settings.";
     if (info && info.kind === "auth") return rejectedCredText(info.pid);
