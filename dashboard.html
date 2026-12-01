@@ -640,6 +640,7 @@
       return missingCredText(mp ? mp.id : pid || miss[1].toLowerCase());
     }
     if (/API key not configured/i.test(msg)) return missingCredText(pid || "deepinfra");
+    if (/already exists/.test(msg)) return "That model ID is taken; change it.";
     var info = provErrInfo(msg, pid);
     if (info && info.kind === "project") return "No Nebius project ID; add in Settings.";
     if (info && info.kind === "auth") return rejectedCredText(info.pid);
@@ -654,7 +655,6 @@
       if (info.kind === "down") return who + " didn't answer; retry soon.";
       if (info.kind === "refused") return who + " refused it; see the CPA log.";
     }
-    if (/already exists/.test(msg)) return "That model ID is taken; change it.";
     if (/^model .* (not found|was removed)$/.test(msg)) return "Removed elsewhere; the list will update.";
     if (/unknown provider/i.test(msg)) return "Unknown provider; fix in Edit.";
     if (/hf_repo/.test(msg)) return "Hugging Face repo must be owner/name.";
@@ -932,8 +932,8 @@
       }
       var m = findModel(id);
       if (m && act === "wake") { m.last_used_unix = Math.floor(Date.now() / 1000); if (m.status !== "running") m.status = "deploying"; }
-      if (m && act === "sleep") m.status = "scaled-to-zero";
-      announce(id + (keep ? ": idle timer reset." : act === "wake" ? " is starting." : " scaled to zero."));
+      if (m && act === "sleep") m.status = "stopping";
+      announce(id + (keep ? ": idle timer reset." : act === "wake" ? " is starting." : " is stopping."));
       if (keep) flash(id, "Awake");
     }, function (e) {
       delete S.busy[id];
@@ -2031,10 +2031,12 @@
     valid($("f-gpu-custom"));
     valid($("f-gpus"));
     valid($("f-volume"));
+    valid($("f-tool"));
+    valid($("f-reason"));
     if (isSelfHosted(next) && !$("f-disk").value) $("f-disk").setAttribute("data-auto", "1");
     refreshHF();
   });
-  $("f-runtime").addEventListener("change", syncRuntime);
+  $("f-runtime").addEventListener("change", function () { valid($("f-tool")); valid($("f-reason")); syncRuntime(); });
   $("f-disk").addEventListener("input", function () { this.removeAttribute("data-auto"); });
   // keepPlace runs fn and holds the form's height only by what keeps n where it was (scrolling would clamp).
   function keepPlace(n, fn) {
@@ -2336,9 +2338,17 @@
     var extra = parseArgs($("f-extra").value);
     if (extra.err) return bad("f-extra", extra.err);
     var was0 = editing ? findModel(editing) || {} : {};
-    if (!self) {
-      if ($("f-tool").value.trim() && !known(TOOL_PARSERS, $("f-tool").value.trim()) && $("f-tool").value.trim() !== was0.tool_parser) return bad("f-tool", "Unknown tool parser; pick one from the list.");
-      if ($("f-reason").value.trim() && !known(REASON_PARSERS, $("f-reason").value.trim()) && $("f-reason").value.trim() !== was0.reasoning_parser) return bad("f-reason", "Unknown reasoning parser; pick one from the list.");
+    var toolVal = $("f-tool").value.trim(), reasonVal = $("f-reason").value.trim();
+    if (!sgl) {
+      if (toolVal === "auto") return bad("f-tool", 'Tool parser "auto" is SGLang-only; pick one from the list.');
+      if (reasonVal === "auto") return bad("f-reason", 'Reasoning parser "auto" is SGLang-only; pick one from the list.');
+      if (!self) {
+        if (toolVal && !known(TOOL_PARSERS, toolVal) && (isSelfHosted(was0.provider) || toolVal !== was0.tool_parser)) return bad("f-tool", "Unknown tool parser; pick one from the list.");
+        if (reasonVal && !known(REASON_PARSERS, reasonVal) && (isSelfHosted(was0.provider) || reasonVal !== was0.reasoning_parser)) return bad("f-reason", "Unknown reasoning parser; pick one from the list.");
+      }
+    } else {
+      if (known(TOOL_PARSERS, toolVal) && !known(SGL_TOOL_PARSERS, toolVal)) return bad("f-tool", "Tool parser is vLLM-only; pick one from the list.");
+      if (known(REASON_PARSERS, reasonVal) && !known(SGL_REASON_PARSERS, reasonVal)) return bad("f-reason", "Reasoning parser is vLLM-only; pick one from the list.");
     }
     var maxIn = $("f-maxin").value.trim();
     if ($("f-maxin").validity.badInput || maxIn !== "" && !(Number(maxIn) >= 1 && Number.isInteger(Number(maxIn)))) return bad("f-maxin", "Max input tokens must be a whole number, e.g. 49152.");
