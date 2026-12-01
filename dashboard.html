@@ -1735,7 +1735,7 @@
     while ((m = re.exec(t))) o[m[1]] = /^\d+(\.\d+)?$/.test(m[2]) ? Number(m[2]) : m[2];
     return Object.keys(o).length ? JSON.stringify(o) : "";
   }
-  function known(list, v) { return v && (" " + list + " ").indexOf(" " + v + " ") >= 0 ? v : ""; } // a parser vLLM has
+  function known(list, v) { return v && (" " + list + " ").indexOf(" " + v + " ") >= 0 ? v : ""; }
   function pastedFlags(t) {
     var f = {}, m;
     t = String(t).replace(/[\u201c\u201d]/g, '"').replace(/[\u2018\u2019]/g, "'").replace(/\\"/g, '"'); // curly quotes, \" escapes
