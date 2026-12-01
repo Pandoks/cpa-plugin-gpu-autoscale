@@ -840,7 +840,7 @@ func TestNebiusCreate(t *testing.T) {
 					}
 				}`,
 				wantDefiniteErr: false,
-				wantPrefix:      "nebius: ",
+				wantPrefix:      "nebius 200: ",
 				wantContains:    "compute.instance.gpu.b300",
 			},
 		}
@@ -1175,6 +1175,140 @@ func TestNebiusStatusAndReadiness(t *testing.T) {
 			t.Fatalf("status after remove dropped readiness cache=(%+v,%v) want initializing", deps["m-cache"], err)
 		}
 	})
+
+	t.Run("status started during in-flight stop or remove does not leave readiness cached", func(t *testing.T) {
+		for _, testCase := range []struct {
+			name       string
+			run        func(*nebiusProvider, *Model) error
+			wantStatus string
+		}{
+			{
+				name: "stop",
+				run: func(p *nebiusProvider, m *Model) error {
+					return p.stop("", m, &deployment{ID: m.DeployID})
+				},
+				wantStatus: "stopping",
+			},
+			{
+				name: "remove",
+				run: func(p *nebiusProvider, m *Model) error {
+					return p.remove("", m, m.DeployID)
+				},
+				wantStatus: "",
+			},
+		} {
+			t.Run(testCase.name, func(t *testing.T) {
+				var probeCode atomic.Int32
+				probeCode.Store(http.StatusOK)
+				probeServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.WriteHeader(int(probeCode.Load()))
+				}))
+				t.Cleanup(probeServer.Close)
+
+				actionEntered := make(chan struct{})
+				releaseAction := make(chan struct{})
+				var (
+					mu             sync.Mutex
+					endpointState  = "RUNNING"
+					endpointExists = true
+					endpointGets   int
+				)
+				raceProvider, _ := newTestNebiusProvider(t, "project-e00race", func(w http.ResponseWriter, r *http.Request) {
+					switch {
+					case r.Method == "GET" && r.URL.Path == "/ai/v1/endpoints/ep-race":
+						mu.Lock()
+						endpointGets++
+						exists, state := endpointExists, endpointState
+						mu.Unlock()
+						if !exists {
+							w.WriteHeader(http.StatusNotFound)
+							return
+						}
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"metadata": map[string]any{"id": "ep-race", "name": "m1-race"},
+							"status":   map[string]any{"state": state, "publicEndpoints": []string{probeServer.URL}},
+						})
+					case r.Method == "POST" && r.URL.Path == "/ai/v1/endpoints/stop":
+						close(actionEntered)
+						<-releaseAction
+						mu.Lock()
+						endpointState = "STOPPING"
+						mu.Unlock()
+						probeCode.Store(http.StatusServiceUnavailable)
+						_ = json.NewEncoder(w).Encode(map[string]any{"resourceId": "ep-race"})
+					case r.Method == "DELETE" && r.URL.Path == "/ai/v1/endpoints/ep-race":
+						close(actionEntered)
+						<-releaseAction
+						mu.Lock()
+						endpointExists = false
+						mu.Unlock()
+						probeCode.Store(http.StatusServiceUnavailable)
+						_ = json.NewEncoder(w).Encode(map[string]any{"resourceId": "ep-race"})
+					default:
+						t.Errorf("unexpected Nebius race request %s %s", r.Method, r.URL.Path)
+						w.WriteHeader(http.StatusMethodNotAllowed)
+					}
+				})
+				raceProvider.do = func(ctx context.Context, callbackID, method, rawURL string, headers map[string][]string, body []byte) (*pluginapi.HTTPResponse, error) {
+					if strings.HasPrefix(rawURL, probeServer.URL) {
+						return testClientHTTPDo(probeServer.Client(), ctx, method, rawURL, headers, body)
+					}
+					return testHTTPDo(ctx, callbackID, method, rawURL, headers, body)
+				}
+
+				m := &Model{ID: "m1", DeployID: "ep-race", DeployName: "m1-race", Endpoint: probeServer.URL, EndpointKey: "ep-key-1"}
+				var (
+					releaseOnce sync.Once
+					waitGroup   sync.WaitGroup
+					actionErr   error
+				)
+				release := func() { releaseOnce.Do(func() { close(releaseAction) }) }
+				waitGroup.Add(1)
+				go func() {
+					defer waitGroup.Done()
+					actionErr = testCase.run(raceProvider, m)
+				}()
+				t.Cleanup(func() {
+					release()
+					waitGroup.Wait()
+				})
+
+				<-actionEntered
+				deps, err := raceProvider.status("", []*Model{m})
+				if err != nil || deps["m1"] == nil || deps["m1"].Status != "running" {
+					t.Fatalf("in-flight status=(%+v,%v) want running to populate cache", deps["m1"], err)
+				}
+
+				release()
+				waitGroup.Wait()
+				if actionErr != nil {
+					t.Fatalf("%s: %v", testCase.name, actionErr)
+				}
+
+				mu.Lock()
+				endpointGets = 0
+				mu.Unlock()
+
+				deps, err = raceProvider.status("", []*Model{m})
+				if err != nil {
+					t.Fatalf("post-%s status: %v", testCase.name, err)
+				}
+				mu.Lock()
+				getsAfter := endpointGets
+				mu.Unlock()
+				if getsAfter != 1 {
+					t.Errorf("endpointGets after %s=%d want 1 (stale readiness cache skipped GET)", testCase.name, getsAfter)
+				}
+				if testCase.wantStatus == "" {
+					if deps["m1"] != nil {
+						t.Errorf("post-remove dep=%+v want nil", deps["m1"])
+					}
+				} else if deps["m1"] == nil || deps["m1"].Status != testCase.wantStatus {
+					t.Errorf("post-%s dep=%+v want status %q", testCase.name, deps["m1"], testCase.wantStatus)
+				}
+			})
+		}
+	})
 }
 
 func TestNebiusStartStopRemove(t *testing.T) {
@@ -1280,12 +1414,12 @@ func TestNebiusStartStopRemove(t *testing.T) {
 			{"OperationConflict 400 payload only", http.StatusBadRequest, `{"code":10,"message":"operation conflict","details":[{"operationConflict":{}}]}`, true, "nebius 400: "},
 			{"BadResourceState 400 code only", http.StatusBadRequest, `{"code":9,"message":"endpoint is stopping","details":[{"code":"BadResourceState"}]}`, true, "nebius 400: "},
 			{"BadResourceState 400 payload only", http.StatusBadRequest, `{"code":9,"message":"endpoint is stopping","details":[{"badResourceState":{"message":"stopping"}}]}`, true, "nebius 400: "},
-			{"OperationConflict 200 operation", http.StatusOK, `{"resourceId":"ep-1","status":{"code":10,"message":"operation conflict","details":[{"code":"OperationConflict","operationConflict":{}}]}}`, true, "nebius: "},
-			{"BadResourceState 200 operation", http.StatusOK, `{"resourceId":"ep-1","status":{"code":9,"message":"endpoint is stopping","details":[{"code":"BadResourceState","badResourceState":{"message":"stopping"}}]}}`, true, "nebius: "},
+			{"OperationConflict 200 operation", http.StatusOK, `{"resourceId":"ep-1","status":{"code":10,"message":"operation conflict","details":[{"code":"OperationConflict","operationConflict":{}}]}}`, true, "nebius 200: "},
+			{"BadResourceState 200 operation", http.StatusOK, `{"resourceId":"ep-1","status":{"code":9,"message":"endpoint is stopping","details":[{"code":"BadResourceState","badResourceState":{"message":"stopping"}}]}}`, true, "nebius 200: "},
 			{"429 rate limited", http.StatusTooManyRequests, `{"code":8,"message":"rate limited"}`, true, "nebius 429: "},
 			{"503 server error", http.StatusServiceUnavailable, `{"code":14,"message":"unavailable"}`, true, "nebius 503: "},
 			{"NotEnoughResources 400 with null badResourceState falls over", http.StatusBadRequest, `{"code":8,"message":"no capacity","details":[{"code":"NotEnoughResources","badResourceState":null}]}`, false, "nebius 400: "},
-			{"NotEnoughResources 200 operation falls over", http.StatusOK, `{"resourceId":"ep-1","status":{"code":8,"message":"no capacity","details":[{"code":"NotEnoughResources"}]}}`, false, "nebius: "},
+			{"NotEnoughResources 200 operation falls over", http.StatusOK, `{"resourceId":"ep-1","status":{"code":8,"message":"no capacity","details":[{"code":"NotEnoughResources"}]}}`, false, "nebius 200: "},
 		}
 		for _, testCase := range cases {
 			t.Run(testCase.name, func(t *testing.T) {

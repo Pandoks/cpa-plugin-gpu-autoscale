@@ -369,6 +369,7 @@ func (p *runPodProvider) create(_ string, m *Model, gpu string) (*deployment, er
 
 func (p *runPodProvider) podAction(podID, action string) error {
 	p.ready.drop(podID)
+	defer p.ready.drop(podID)
 
 	err := p.doJSON("POST", "/pods/"+url.PathEscape(podID)+"/action", map[string]string{"action": action}, nil)
 	if err == nil || action != "start" {
@@ -395,6 +396,7 @@ func (p *runPodProvider) stop(callbackID string, m *Model, dep *deployment) erro
 
 func (p *runPodProvider) remove(_ string, _ *Model, deployID string) error {
 	p.ready.drop(deployID)
+	defer p.ready.drop(deployID)
 
 	err := p.doJSON("DELETE", "/pods/"+url.PathEscape(deployID), nil, nil)
 	if isHTTPStatus(err, http.StatusNotFound) {

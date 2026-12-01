@@ -382,7 +382,7 @@ func nebiusError(status int, body []byte) error {
 
 func nebiusOperationError(status *nebiusRPCStatus) error {
 	message := cmp.Or(formatNebiusStatus(status), fmt.Sprintf("operation failed with code %d", status.Code))
-	return fmt.Errorf("nebius: %s", truncate(message, 300))
+	return fmt.Errorf("nebius 200: %s", truncate(message, 300))
 }
 
 func isNebiusKeepStartStatus(status *nebiusRPCStatus) bool {
@@ -677,6 +677,7 @@ func (p *nebiusProvider) create(_ string, m *Model, gpu string) (*deployment, er
 
 func (p *nebiusProvider) endpointAction(endpointID, action string) error {
 	p.ready.drop(endpointID)
+	defer p.ready.drop(endpointID)
 
 	var operation nebiusOperation
 	err := p.doJSON("POST", "/ai/v1/endpoints/"+action, map[string]string{"id": endpointID}, &operation)
@@ -713,6 +714,7 @@ func (p *nebiusProvider) stop(_ string, _ *Model, dep *deployment) error {
 
 func (p *nebiusProvider) remove(_ string, _ *Model, deployID string) error {
 	p.ready.drop(deployID)
+	defer p.ready.drop(deployID)
 
 	var operation nebiusOperation
 	err := p.doJSON("DELETE", "/ai/v1/endpoints/"+url.PathEscape(deployID), nil, &operation)

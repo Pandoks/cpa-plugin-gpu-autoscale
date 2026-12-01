@@ -793,6 +793,133 @@ func TestRunPodLifecycle(t *testing.T) {
 		}
 	})
 
+	t.Run("status started during in-flight stop or remove does not leave readiness cached", func(t *testing.T) {
+		for _, testCase := range []struct {
+			name       string
+			run        func(*runPodProvider, *Model) error
+			wantStatus string
+		}{
+			{
+				name: "stop",
+				run: func(p *runPodProvider, m *Model) error {
+					return p.stop("", m, &deployment{ID: m.DeployID})
+				},
+				wantStatus: "stopped",
+			},
+			{
+				name: "remove",
+				run: func(p *runPodProvider, m *Model) error {
+					return p.remove("", m, m.DeployID)
+				},
+				wantStatus: "",
+			},
+		} {
+			t.Run(testCase.name, func(t *testing.T) {
+				actionEntered := make(chan struct{})
+				releaseAction := make(chan struct{})
+				var (
+					mu        sync.Mutex
+					podStatus = "RUNNING"
+					podExists = true
+					probeCode = http.StatusOK
+					podGets   int
+				)
+				p, _ := newTestRunPodProvider(t, func(w http.ResponseWriter, r *http.Request) {
+					if strings.HasPrefix(r.URL.Path, "/proxy/") {
+						mu.Lock()
+						code := probeCode
+						mu.Unlock()
+						w.WriteHeader(code)
+						return
+					}
+					switch {
+					case r.Method == "GET" && r.URL.Path == "/pods/pod-race":
+						mu.Lock()
+						podGets++
+						exists, status := podExists, podStatus
+						mu.Unlock()
+						if !exists {
+							w.WriteHeader(http.StatusNotFound)
+							return
+						}
+						_ = json.NewEncoder(w).Encode(map[string]any{"id": "pod-race", "name": "m1-race", "status": status})
+					case r.Method == "POST" && r.URL.Path == "/pods/pod-race/action":
+						close(actionEntered)
+						<-releaseAction
+						mu.Lock()
+						podStatus = "EXITED"
+						probeCode = http.StatusServiceUnavailable
+						mu.Unlock()
+						w.WriteHeader(http.StatusOK)
+						_, _ = w.Write([]byte(`{"id":"pod-race","status":"EXITED"}`))
+					case r.Method == "DELETE" && r.URL.Path == "/pods/pod-race":
+						close(actionEntered)
+						<-releaseAction
+						mu.Lock()
+						podExists = false
+						probeCode = http.StatusServiceUnavailable
+						mu.Unlock()
+						w.WriteHeader(http.StatusNoContent)
+					default:
+						t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+						w.WriteHeader(http.StatusNotFound)
+					}
+				})
+
+				m := &Model{ID: "m1", DeployID: "pod-race", DeployName: "m1-race", EndpointKey: "ep-k"}
+				var (
+					releaseOnce sync.Once
+					waitGroup   sync.WaitGroup
+					actionErr   error
+				)
+				release := func() { releaseOnce.Do(func() { close(releaseAction) }) }
+				waitGroup.Add(1)
+				go func() {
+					defer waitGroup.Done()
+					actionErr = testCase.run(p, m)
+				}()
+				t.Cleanup(func() {
+					release()
+					waitGroup.Wait()
+				})
+
+				<-actionEntered
+				deps, err := p.status("", []*Model{m})
+				if err != nil || deps["m1"] == nil || deps["m1"].Status != "running" {
+					t.Fatalf("in-flight status=(%+v,%v) want running to populate cache", deps["m1"], err)
+				}
+
+				release()
+				waitGroup.Wait()
+				if actionErr != nil {
+					t.Fatalf("%s: %v", testCase.name, actionErr)
+				}
+
+				mu.Lock()
+				podGets = 0
+				mu.Unlock()
+
+				deps, err = p.status("", []*Model{m})
+				if err != nil {
+					t.Fatalf("post-%s status: %v", testCase.name, err)
+				}
+				mu.Lock()
+				getsAfter := podGets
+				mu.Unlock()
+				if getsAfter != 1 {
+					t.Errorf("podGets after %s=%d want 1 (stale readiness cache skipped GET)", testCase.name, getsAfter)
+				}
+				if testCase.wantStatus == "" {
+					if deps["m1"] != nil {
+						t.Errorf("post-remove dep=%+v want nil", deps["m1"])
+					}
+				} else if deps["m1"] == nil || deps["m1"].Status != testCase.wantStatus {
+					t.Errorf("post-%s dep=%+v want status %q", testCase.name, deps["m1"], testCase.wantStatus)
+				}
+			})
+		}
+	})
+
 	t.Run("start maps 400 to errReplace and 409/429/5xx/transport error to errKeepDeployment", func(t *testing.T) {
 		var (
 			mu           sync.Mutex

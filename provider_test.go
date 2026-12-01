@@ -899,15 +899,15 @@ func TestAutoscaleTransitions(t *testing.T) {
 		}
 		s := setupProviderModels(t, fake, &Model{
 			ID: "m1", Provider: "fake-cloud", HFRepo: "O/M", GPUs: []string{"1xB300", "2xB200"}, Context: 32768, DiskGB: 300,
-			DeployName: "m1-uncertain", GPU: "1xB300", EndpointKey: "ep-key",
+			DeployName: "m1-uncertain", GPU: "2xB200", EndpointKey: "ep-key",
 		})
 		s.markCreateUncertain("m1", time.Now().Unix()-121)
 
 		if _, err := ensureRunning("", "m1"); err == nil {
 			t.Fatal("expected error when remaining GPU rejects create")
 		}
-		if !slices.Equal(fake.creates, []string{"2xB200"}) {
-			t.Errorf("creates=%v want [2xB200]", fake.creates)
+		if !slices.Equal(fake.creates, []string{"1xB300"}) {
+			t.Errorf("creates=%v want [1xB300]", fake.creates)
 		}
 		if s.createUncertainAt("m1") != 0 {
 			t.Errorf("createUncertainAt=%d want 0 after all-GPUs-rejected unlink", s.createUncertainAt("m1"))
@@ -951,10 +951,9 @@ func TestAutoscaleTransitions(t *testing.T) {
 		if _, err := ensureRunning("", "m1"); !errors.Is(err, errNoGPU) {
 			t.Fatalf("during 10m cooldown err=%v want errNoGPU", err)
 		}
-		oldGrace := time.Now().Unix() - gpuRetryAfter - 200
-		oldFail := time.Now().Unix() - gpuRetryAfter - 1
-		s.markCreateUncertain("m1", oldGrace)
-		s.markGPUFailed("m1", "1xB300", oldFail)
+		now := time.Now().Unix()
+		s.markCreateUncertain("m1", now-800)
+		s.markGPUFailed("m1", "1xB300", now-601)
 		if status, err := ensureRunning("", "m1"); err != nil || status != "deploying" {
 			t.Fatalf("after 10m cooldown=(%q,%v) want (deploying,nil)", status, err)
 		}
@@ -2409,6 +2408,8 @@ func TestListModelsContract(t *testing.T) {
 		{ID: "m-grace", Provider: "cloud-ok", HFRepo: "O/A", GPUs: []string{"1xB300"}, Context: 32768, DiskGB: 300, DeployName: "m-grace-1", GPU: "1xB300"},
 		{ID: "m-grace-restart", Provider: "cloud-ok", HFRepo: "O/A", GPUs: []string{"1xB300"}, Context: 32768, DiskGB: 300, DeployName: "m-grace-restart-1", GPU: "1xB300"},
 		{ID: "m-grace-expired", Provider: "cloud-ok", HFRepo: "O/A", GPUs: []string{"1xB300"}, Context: 32768, DiskGB: 300, DeployName: "m-grace-expired-1", GPU: "1xB300"},
+		{ID: "m-gone", Provider: "cloud-ok", HFRepo: "O/A", GPUs: []string{"1xB300"}, Context: 32768, DiskGB: 300, DeployID: "dep-gone", DeployName: "m-gone-1", GPU: "1xB300"},
+		{ID: "m-unprovisioned", Provider: "cloud-ok", HFRepo: "O/A", GPUs: []string{"1xB300"}, Context: 32768, DiskGB: 300},
 		{ID: "m-unconf", Provider: "cloud-unconf", HFRepo: "O/B", GPUs: []string{"1xB300"}, Context: 32768, DiskGB: 300},
 		{ID: "m-fail", Provider: "cloud-fail", HFRepo: "O/C", GPUs: []string{"1xB300"}, Context: 32768, DiskGB: 300, GPU: "1xB300"},
 		{ID: "m-unknown", Provider: "ghost-cloud", HFRepo: "O/D", GPUs: []string{"1xB300"}, Context: 32768, DiskGB: 300},
@@ -2470,6 +2471,12 @@ func TestListModelsContract(t *testing.T) {
 	}
 	if modelsByID["m-grace-expired"].Status != "scaled-to-zero" {
 		t.Errorf("m-grace-expired status=%q want scaled-to-zero", modelsByID["m-grace-expired"].Status)
+	}
+	if modelsByID["m-gone"].Status != "scaled-to-zero" {
+		t.Errorf("m-gone status=%q want scaled-to-zero", modelsByID["m-gone"].Status)
+	}
+	if modelsByID["m-unprovisioned"].Status != "scaled-to-zero" {
+		t.Errorf("m-unprovisioned status=%q want scaled-to-zero", modelsByID["m-unprovisioned"].Status)
 	}
 	if s.lastRunningAt("m-ok") == 0 {
 		t.Error("listModelsResponse did not stamp lastRunningAt for running model")
