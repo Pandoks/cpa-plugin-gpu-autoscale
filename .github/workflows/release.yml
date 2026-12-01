@@ -15,15 +15,15 @@ jobs:
           - runner: ubuntu-24.04
             os: linux
             arch: amd64
-            library: deepinfra-autoscale.so
+            library: gpu-autoscale.so
           - runner: ubuntu-24.04-arm
             os: linux
             arch: arm64
-            library: deepinfra-autoscale.so
+            library: gpu-autoscale.so
           - runner: macos-latest
             os: darwin
             arch: arm64
-            library: deepinfra-autoscale.dylib
+            library: gpu-autoscale.dylib
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -39,7 +39,7 @@ jobs:
           ARCH: ${{ matrix.arch }}
           LIBRARY: ${{ matrix.library }}
         run: |
-          zip -j "dist/deepinfra-autoscale_${GITHUB_REF_NAME#v}_${OS}_${ARCH}.zip" \
+          zip -j "dist/gpu-autoscale_${GITHUB_REF_NAME#v}_${OS}_${ARCH}.zip" \
             "dist/$LIBRARY" LICENSE README.md
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:

@@ -2,7 +2,9 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -17,48 +19,75 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
-// Model is a user-defined DeepInfra-hosted model, managed from the dashboard and persisted to the
-// state file so it survives restarts.
 type Model struct {
-	ID          string `json:"id"`
-	DisplayName string `json:"display_name,omitempty"`
-	HFRepo      string `json:"hf_repo"`
-	Revision    string `json:"revision,omitempty"`
-	// GPUs are the configs the model may run on, e.g. "2xH200-141GB"; provisioning takes the
-	// cheapest one DeepInfra has available and moves down the list when one fails.
-	GPUs            []string `json:"gpus"`
-	Context         int64    `json:"context"`
-	Quantization    string   `json:"quantization,omitempty"`
-	ToolParser      string   `json:"tool_parser,omitempty"`
-	ReasoningParser string   `json:"reasoning_parser,omitempty"`
-	EnableThinking  bool     `json:"enable_thinking,omitempty"`
-	MaxBatchSize    int      `json:"max_batch_size,omitempty"`
-	// GenerationConfig is the deployment's default sampling, for clients like Claude Code that send none.
-	GenerationConfig map[string]any `json:"generation_config,omitempty"`
-	// SpeculativeConfig is vLLM's --speculative-config, e.g. a draft model that speeds up decoding.
+	ID                string         `json:"id"`
+	Provider          string         `json:"provider,omitempty"`
+	DisplayName       string         `json:"display_name,omitempty"`
+	HFRepo            string         `json:"hf_repo"`
+	Revision          string         `json:"revision,omitempty"`
+	GPUs              []string       `json:"gpus"`
+	Context           int64          `json:"context"`
+	Runtime           string         `json:"runtime,omitempty"`
+	Image             string         `json:"image,omitempty"`
+	ExtraArgs         []string       `json:"extra_args,omitempty"`
+	DiskGB            int            `json:"disk_gb,omitempty"`
+	Volume            string         `json:"volume,omitempty"`
+	Quantization      string         `json:"quantization,omitempty"`
+	ToolParser        string         `json:"tool_parser,omitempty"`
+	ReasoningParser   string         `json:"reasoning_parser,omitempty"`
+	EnableThinking    bool           `json:"enable_thinking,omitempty"`
+	MaxBatchSize      int            `json:"max_batch_size,omitempty"`
+	GenerationConfig  map[string]any `json:"generation_config,omitempty"`
 	SpeculativeConfig map[string]any `json:"speculative_config,omitempty"`
-	// LoopGuard is "on", "observe" or "off" (the default); see loopguard.go.
-	LoopGuard string `json:"loop_guard,omitempty"`
-	// MaxInputTokens, when set, rejects a Claude Code request whose estimated input is larger, so
-	// Claude Code compacts the conversation; see estimateTokens.
-	MaxInputTokens int64 `json:"max_input_tokens,omitempty"`
+	LoopGuard         string         `json:"loop_guard,omitempty"`
+	MaxInputTokens    int64          `json:"max_input_tokens,omitempty"`
 
-	// Deployment linkage, learned at create/reconcile time and persisted. GPU is the config the
-	// deployment was created on.
-	DeployID      string `json:"deploy_id,omitempty"`
-	DeepInfraName string `json:"deepinfra_name,omitempty"`
-	GPU           string `json:"gpu,omitempty"`
+	// Deployment linkage, learned at create/reconcile time and persisted in the 0600 state file.
+	DeployID    string `json:"deploy_id,omitempty"`
+	DeployName  string `json:"deploy_name,omitempty"`
+	GPU         string `json:"gpu,omitempty"`
+	Endpoint    string `json:"endpoint,omitempty"`
+	EndpointKey string `json:"endpoint_key,omitempty"`
+}
+
+func (m *Model) UnmarshalJSON(data []byte) error {
+	type modelAlias Model
+	var aux struct {
+		*modelAlias
+		LegacyName string `json:"deepinfra_name"`
+	}
+	aux.modelAlias = (*modelAlias)(m)
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	if m.DeployName == "" && aux.LegacyName != "" {
+		m.DeployName = aux.LegacyName
+	}
+	return nil
+}
+
+func (m Model) public() Model {
+	m.EndpointKey = ""
+	return m
 }
 
 const defaultMaxBatchSize = 64
 
 var modelIDPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
 
-// validate checks a model definition submitted from the dashboard.
 func (m *Model) validate() error {
 	if !modelIDPattern.MatchString(m.ID) {
 		return fmt.Errorf("invalid model id %q (allowed: letters, digits, . _ -, max 64)", m.ID)
 	}
+
+	providerID := strings.TrimSpace(m.Provider)
+	if providerID == "" {
+		providerID = providerDeepInfra
+	}
+	if _, err := lookupProvider(providerID); err != nil {
+		return err
+	}
+
 	if strings.Count(m.HFRepo, "/") != 1 || strings.TrimSpace(m.HFRepo) != m.HFRepo || m.HFRepo == "" {
 		return fmt.Errorf("invalid hf_repo %q (expected owner/name)", m.HFRepo)
 	}
@@ -75,12 +104,14 @@ func (m *Model) validate() error {
 		}
 		seen[gpu] = true
 	}
+
 	if m.Context <= 0 {
 		return fmt.Errorf("context must be positive")
 	}
 	if utf8.RuneCountInString(m.DisplayName) > 64 {
 		return fmt.Errorf("display name is longer than 64 characters")
 	}
+
 	for key, value := range m.GenerationConfig {
 		if !generationConfigKeys[key] {
 			return fmt.Errorf("unsupported generation_config key %q", key)
@@ -94,6 +125,7 @@ func (m *Model) validate() error {
 			return fmt.Errorf("speculative_config needs a method, e.g. dflash")
 		}
 	}
+
 	switch m.LoopGuard {
 	case "", loopGuardOff, loopGuardObserve, loopGuardOn:
 	default:
@@ -101,6 +133,57 @@ func (m *Model) validate() error {
 	}
 	if m.MaxInputTokens < 0 {
 		return fmt.Errorf("max_input_tokens must not be negative")
+	}
+
+	if providerID == providerDeepInfra {
+		if m.Runtime != "" {
+			return fmt.Errorf("runtime is not supported on deepinfra")
+		}
+		if m.Image != "" {
+			return fmt.Errorf("image is not supported on deepinfra")
+		}
+		if m.DiskGB != 0 {
+			return fmt.Errorf("disk_gb is not supported on deepinfra")
+		}
+		if m.Volume != "" {
+			return fmt.Errorf("volume is not supported on deepinfra")
+		}
+		return nil
+	}
+
+	runtime := m.Runtime
+	if runtime == "" {
+		runtime = runtimeVLLM
+	}
+	switch runtime {
+	case runtimeVLLM, runtimeSGLang:
+	default:
+		return fmt.Errorf("runtime must be %s or %s, not %q", runtimeVLLM, runtimeSGLang, m.Runtime)
+	}
+	if m.DiskGB <= 0 {
+		return fmt.Errorf("disk_gb must be positive for %s", providerID)
+	}
+	if m.Image != "" && strings.ContainsAny(m.Image, " \t\r\n") {
+		return fmt.Errorf("invalid image %q", m.Image)
+	}
+	if m.Volume != "" && strings.ContainsAny(m.Volume, " \t\r\n") {
+		return fmt.Errorf("invalid volume %q", m.Volume)
+	}
+	if providerID == providerNebius {
+		for _, gpu := range m.GPUs {
+			if _, _, _, err := parseNebiusGPU(gpu); err != nil {
+				return err
+			}
+		}
+	}
+
+	if runtime == runtimeSGLang {
+		if len(m.GenerationConfig) > 0 {
+			return fmt.Errorf("generation_config is only supported with runtime vllm (sglang has no server-wide sampling override)")
+		}
+		if len(m.SpeculativeConfig) > 0 {
+			return fmt.Errorf("speculative_config is only supported with runtime vllm (for sglang pass speculative flags in extra_args)")
+		}
 	}
 	return nil
 }
@@ -112,16 +195,30 @@ var generationConfigKeys = map[string]bool{
 	"top_k": true, "top_p": true, "min_p": true, "max_new_tokens": true,
 }
 
-// normalize fills derived/default fields.
 func (m *Model) normalize() {
+	m.Provider = strings.TrimSpace(m.Provider)
+	if m.Provider == "" {
+		m.Provider = providerDeepInfra
+	}
 	m.DisplayName = strings.TrimSpace(m.DisplayName)
+	m.Runtime = strings.TrimSpace(m.Runtime)
+	m.Image = strings.TrimSpace(m.Image)
+	m.Volume = strings.TrimSpace(m.Volume)
+
+	if m.Provider != providerDeepInfra && m.Runtime == "" {
+		m.Runtime = runtimeVLLM
+	}
 	if len(m.GPUs) == 0 && m.GPU != "" {
 		m.GPUs = []string{m.GPU} // state from before GPU lists
 	}
 	if m.MaxBatchSize <= 0 {
 		m.MaxBatchSize = defaultMaxBatchSize
 	}
-	// An empty map is "unset": the list view omits it, so keep it nil or an edit would look like a change.
+
+	// Empty slices/maps mean "unset": the list view omits them, so keep them nil or an edit looks like a change.
+	if len(m.ExtraArgs) == 0 {
+		m.ExtraArgs = nil
+	}
 	if len(m.GenerationConfig) == 0 {
 		m.GenerationConfig = nil
 	}
@@ -132,9 +229,6 @@ func (m *Model) normalize() {
 
 var gpuPattern = regexp.MustCompile(`^(\d+)x(.+)$`)
 
-// needsRedeploy reports whether updating a model from old to m invalidates its deployment: any
-// setting baked in at creation changed, or its GPU was taken off the list. The name in Claude Code,
-// the loop guard and max_input_tokens apply per request, and a new GPU list applies at the next wake.
 func (m *Model) needsRedeploy(old *Model) bool {
 	if old.GPU != "" && !slices.Contains(m.GPUs, old.GPU) {
 		return true
@@ -142,20 +236,16 @@ func (m *Model) needsRedeploy(old *Model) bool {
 	return m.settingsChanged(old)
 }
 
-// settingsChanged reports whether any deployment setting differs from old's, i.e. the GPU list
-// and the other per-request fields are not compared.
 func (m *Model) settingsChanged(old *Model) bool {
 	return !reflect.DeepEqual(old.deploymentSettings(), m.deploymentSettings())
 }
 
 func (m Model) deploymentSettings() Model {
 	m.DisplayName, m.LoopGuard, m.GPUs, m.MaxInputTokens = "", "", nil, 0
-	m.DeployID, m.DeepInfraName, m.GPU = "", "", ""
+	m.DeployID, m.DeployName, m.GPU, m.Endpoint, m.EndpointKey = "", "", "", "", ""
 	return m
 }
 
-// parseGPU splits a dashboard GPU string like "2xH200-141GB" into the DeepInfra gpu name
-// ("H200-141GB") and GPU count (2).
 func parseGPU(s string) (gpu string, num int, err error) {
 	m := gpuPattern.FindStringSubmatch(strings.TrimSpace(s))
 	if m == nil {
@@ -168,33 +258,46 @@ func parseGPU(s string) (gpu string, num int, err error) {
 	return m[2], n, nil
 }
 
-// store holds the managed models and their live activity, and persists definitions to disk.
+func parseNebiusGPU(gpu string) (platform, preset string, count int, err error) {
+	rest, count, err := parseGPU(gpu)
+	if err != nil {
+		return "", "", 0, err
+	}
+	platform, preset, ok := strings.Cut(rest, "/")
+	if !ok || platform == "" || preset == "" {
+		return "", "", 0, fmt.Errorf("invalid Nebius gpu %q (expected <count>x<platform>/<preset>)", gpu)
+	}
+	return platform, preset, count, nil
+}
+
 type store struct {
-	mu       sync.RWMutex
-	models   map[string]*Model
-	lastUsed map[string]int64 // model id -> unix seconds of last request
-	runStart map[string]int64 // model id -> unix seconds the current running instance was woken
-	// failedGPUs is model id -> GPU config -> unix seconds a deployment on it last failed to start.
-	failedGPUs map[string]map[string]int64
-	// provisionErr is model id -> why the last provisioning attempt found no GPU, for the dashboard.
-	provisionErr map[string]string
-	path         string
+	mu              sync.RWMutex
+	models          map[string]*Model
+	lastUsed        map[string]int64
+	runStart        map[string]int64
+	lastRunning     map[string]int64
+	createUncertain map[string]int64
+	failedGPUs      map[string]map[string]int64
+	provisionErr    map[string]string
+	path            string
+	dirty           bool
 
 	idLocksMu sync.Mutex
 	idLocks   map[string]*sync.Mutex
 }
 
 var modelStore = &store{
-	models:       map[string]*Model{},
-	lastUsed:     map[string]int64{},
-	runStart:     map[string]int64{},
-	failedGPUs:   map[string]map[string]int64{},
-	provisionErr: map[string]string{},
-	idLocks:      map[string]*sync.Mutex{},
+	models:          map[string]*Model{},
+	lastUsed:        map[string]int64{},
+	runStart:        map[string]int64{},
+	lastRunning:     map[string]int64{},
+	createUncertain: map[string]int64{},
+	failedGPUs:      map[string]map[string]int64{},
+	provisionErr:    map[string]string{},
+	idLocks:         map[string]*sync.Mutex{},
 }
 
-// lock serializes provision/wake/sleep/remove for one model id so they can't race into an
-// orphaned (billing-but-untracked) deployment. Returns the unlock func.
+// lock serializes lifecycle operations per model id so they cannot orphan a deployment.
 func (s *store) lock(id string) func() {
 	s.idLocksMu.Lock()
 	l := s.idLocks[id]
@@ -207,20 +310,33 @@ func (s *store) lock(id string) func() {
 	return l.Unlock
 }
 
-// load reads persisted models from the state file at the given path. Missing file is not an error.
 func (s *store) load(path string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.path = path
+	s.dirty = false
+
+	readPath := path
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return // first run or unreadable; start empty
+		if errors.Is(err, os.ErrNotExist) {
+			legacy := filepath.Join(filepath.Dir(path), "deepinfra-autoscale-state.json")
+			if legacy != path {
+				readPath = legacy
+				data, err = os.ReadFile(legacy)
+			}
+		}
+		if err != nil {
+			return
+		}
 	}
+
 	var persisted []*Model
 	if err := json.Unmarshal(data, &persisted); err != nil {
-		hostLog("warn", fmt.Sprintf("deepinfra-autoscale: state file %s is corrupt, ignoring: %v", path, err))
+		hostLog("warn", fmt.Sprintf("gpu-autoscale: state file %s is corrupt, ignoring: %v", readPath, err))
 		return
 	}
+
 	s.models = make(map[string]*Model, len(persisted))
 	for _, m := range persisted {
 		m.normalize()
@@ -228,9 +344,9 @@ func (s *store) load(path string) {
 	}
 }
 
-// saveLocked writes the current model set to disk atomically. Caller holds s.mu.
 func (s *store) saveLocked() error {
 	if s.path == "" {
+		s.dirty = false
 		return nil
 	}
 	list := make([]*Model, 0, len(s.models))
@@ -251,7 +367,17 @@ func (s *store) saveLocked() error {
 	if err := os.Rename(tmp, s.path); err != nil {
 		return fmt.Errorf("rename state: %w", err)
 	}
+	s.dirty = false
 	return nil
+}
+
+func cloneModel(m *Model) *Model {
+	cp := *m
+	cp.GPUs = slices.Clone(m.GPUs)
+	cp.ExtraArgs = slices.Clone(m.ExtraArgs)
+	cp.GenerationConfig = maps.Clone(m.GenerationConfig)
+	cp.SpeculativeConfig = maps.Clone(m.SpeculativeConfig)
+	return &cp
 }
 
 func (s *store) get(id string) (*Model, bool) {
@@ -261,8 +387,7 @@ func (s *store) get(id string) (*Model, bool) {
 	if !ok {
 		return nil, false
 	}
-	cp := *m
-	return &cp, true
+	return cloneModel(m), true
 }
 
 func (s *store) has(id string) bool {
@@ -277,21 +402,18 @@ func (s *store) list() []*Model {
 	defer s.mu.RUnlock()
 	out := make([]*Model, 0, len(s.models))
 	for _, m := range s.models {
-		cp := *m
-		out = append(out, &cp)
+		out = append(out, cloneModel(m))
 	}
 	return out
 }
 
-// add inserts a new model (error if the id already exists) and persists. If persistence fails the
-// add is rolled back, so an add that returns nil is durable.
 func (s *store) add(m *Model) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, exists := s.models[m.ID]; exists {
 		return fmt.Errorf("model %q already exists", m.ID)
 	}
-	s.models[m.ID] = m
+	s.models[m.ID] = cloneModel(m)
 	if err := s.saveLocked(); err != nil {
 		delete(s.models, m.ID)
 		return err
@@ -299,7 +421,6 @@ func (s *store) add(m *Model) error {
 	return nil
 }
 
-// update replaces an existing model and persists, rolling back if persistence fails.
 func (s *store) update(m *Model) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -307,7 +428,7 @@ func (s *store) update(m *Model) error {
 	if !exists {
 		return fmt.Errorf("model %q not found", m.ID)
 	}
-	s.models[m.ID] = m
+	s.models[m.ID] = cloneModel(m)
 	if err := s.saveLocked(); err != nil {
 		s.models[m.ID] = old
 		return err
@@ -315,7 +436,6 @@ func (s *store) update(m *Model) error {
 	return nil
 }
 
-// remove deletes a model and its activity, and persists. Returns the removed model.
 func (s *store) remove(id string) (*Model, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -326,26 +446,53 @@ func (s *store) remove(id string) (*Model, bool) {
 	delete(s.models, id)
 	delete(s.lastUsed, id)
 	delete(s.runStart, id)
+	delete(s.lastRunning, id)
+	delete(s.createUncertain, id)
 	delete(s.failedGPUs, id)
 	delete(s.provisionErr, id)
 	if err := s.saveLocked(); err != nil {
-		hostLog("error", fmt.Sprintf("deepinfra-autoscale: persist after remove %s: %v", id, err))
+		s.dirty = true
+		hostLog("error", fmt.Sprintf("gpu-autoscale: persist after remove %s: %v", id, err))
 	}
 	return m, true
 }
 
-// setDeployment records the DeepInfra deploy linkage for a model and the GPU it runs on, and persists.
-func (s *store) setDeployment(id, deployID, deepInfraName, gpu string) {
+func (s *store) setDeployment(id, deployID, deployName, gpu, endpoint, endpointKey string) error {
+	_, err := s.writeDeployment(id, false, "", "", deployID, deployName, gpu, endpoint, endpointKey)
+	return err
+}
+
+func (s *store) setDeploymentIf(id, expectedDeployID, expectedDeployName, deployID, deployName, gpu, endpoint, endpointKey string) (bool, error) {
+	return s.writeDeployment(id, true, expectedDeployID, expectedDeployName, deployID, deployName, gpu, endpoint, endpointKey)
+}
+
+func (s *store) writeDeployment(id string, checkExpected bool, expectedDeployID, expectedDeployName, deployID, deployName, gpu, endpoint, endpointKey string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if m, ok := s.models[id]; ok {
-		m.DeployID = deployID
-		m.DeepInfraName = deepInfraName
-		m.GPU = gpu
-		if err := s.saveLocked(); err != nil {
-			hostLog("error", fmt.Sprintf("deepinfra-autoscale: persist deploy linkage %s: %v", id, err))
-		}
+	m, ok := s.models[id]
+	if !ok {
+		return false, nil
 	}
+	if checkExpected && (m.DeployID != expectedDeployID || m.DeployName != expectedDeployName) {
+		return false, nil
+	}
+
+	unchanged := m.DeployID == deployID && m.DeployName == deployName && m.GPU == gpu && m.Endpoint == endpoint && m.EndpointKey == endpointKey
+	if unchanged && !s.dirty {
+		return true, nil
+	}
+
+	m.DeployID = deployID
+	m.DeployName = deployName
+	m.GPU = gpu
+	m.Endpoint = endpoint
+	m.EndpointKey = endpointKey
+	if err := s.saveLocked(); err != nil {
+		s.dirty = true
+		hostLog("error", fmt.Sprintf("gpu-autoscale: persist deploy linkage %s: %v", id, err))
+		return true, err
+	}
+	return true, nil
 }
 
 func (s *store) markUsed(id string, now int64) {
@@ -364,10 +511,45 @@ func (s *store) markRunning(id string, now int64) {
 	}
 }
 
+func (s *store) markLastRunning(id string, now int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.models[id]; ok {
+		s.lastRunning[id] = now
+	}
+}
+
+func (s *store) lastRunningAt(id string) int64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.lastRunning[id]
+}
+
 func (s *store) clearRunning(id string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.runStart, id)
+	delete(s.lastRunning, id)
+}
+
+func (s *store) markCreateUncertain(id string, now int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.models[id]; ok {
+		s.createUncertain[id] = now
+	}
+}
+
+func (s *store) createUncertainAt(id string) int64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.createUncertain[id]
+}
+
+func (s *store) clearCreateUncertain(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.createUncertain, id)
 }
 
 func (s *store) markGPUFailed(id, gpu string, now int64) {
@@ -382,7 +564,12 @@ func (s *store) markGPUFailed(id, gpu string, now int64) {
 	s.failedGPUs[id][gpu] = now
 }
 
-// recentlyFailed returns the GPUs a model failed to start on within gpuRetryAfter of now.
+func (s *store) gpuFailedAt(id, gpu string) int64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.failedGPUs[id][gpu]
+}
+
 func (s *store) recentlyFailed(id string, now int64) map[string]bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -395,7 +582,6 @@ func (s *store) recentlyFailed(id string, now int64) map[string]bool {
 	return out
 }
 
-// clearFailedGPUs forgets a model's failed GPU starts, e.g. when its deployment is deleted for a settings change.
 func (s *store) clearFailedGPUs(id string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -424,25 +610,31 @@ func (s *store) activity(id string) (lastUsed, runStart int64) {
 	return s.lastUsed[id], s.runStart[id]
 }
 
-// toModelInfo renders a managed model as a CPA ModelInfo for /v1/models.
 func (m *Model) toModelInfo() pluginapi.ModelInfo {
-	name := m.DeepInfraName
+	name := m.DeployName
 	if name == "" {
 		name = m.ID
 	}
+
 	displayName := m.DisplayName
 	if displayName == "" {
 		displayName = m.ID
 	}
+
+	providerLabel := m.Provider
+	if p, err := lookupProvider(m.Provider); err == nil {
+		providerLabel = p.label()
+	}
+
 	return pluginapi.ModelInfo{
 		ID:                         m.ID,
 		Object:                     "model",
 		Created:                    time.Now().Unix(),
-		OwnedBy:                    "deepinfra",
+		OwnedBy:                    m.Provider,
 		Type:                       "chat",
 		DisplayName:                displayName,
 		Name:                       name,
-		Description:                fmt.Sprintf("DeepInfra %s on %s", m.HFRepo, strings.Join(m.GPUs, " or ")),
+		Description:                fmt.Sprintf("%s %s on %s", providerLabel, m.HFRepo, strings.Join(m.GPUs, " or ")),
 		ContextLength:              m.Context,
 		InputTokenLimit:            m.Context,
 		OutputTokenLimit:           m.Context,

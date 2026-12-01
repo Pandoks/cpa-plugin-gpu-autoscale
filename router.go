@@ -28,6 +28,6 @@ func handleModelRoute(req []byte) []byte {
 	return envelope(pluginapi.ModelRouteResponse{
 		Handled:    true,
 		TargetKind: pluginapi.ModelRouteTargetKind("self"),
-		Reason:     "deepinfra-autoscale managed model",
+		Reason:     "gpu-autoscale managed model",
 	}, nil)
 }

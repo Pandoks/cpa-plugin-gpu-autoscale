@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
@@ -13,10 +14,8 @@ import (
 //go:embed dashboard.html
 var dashboardHTML []byte
 
-const pluginID = "deepinfra-autoscale"
+const pluginID = "gpu-autoscale"
 
-// handleManagementRegister declares the JSON API routes (authenticated, under /v0/management/)
-// and the HTML dashboard resource (unauthenticated GET, under /v0/resource/plugins/<id>/).
 func handleManagementRegister() []byte {
 	resp := rpcManagementRegistration{
 		Routes: []pluginapi.ManagementRoute{
@@ -26,10 +25,10 @@ func handleManagementRegister() []byte {
 			{Method: "DELETE", Path: "/" + pluginID + "/models", Description: "Remove a managed model"},
 			{Method: "POST", Path: "/" + pluginID + "/models/wake", Description: "Start a model's GPUs"},
 			{Method: "POST", Path: "/" + pluginID + "/models/sleep", Description: "Scale a model to zero"},
-			{Method: "PUT", Path: "/" + pluginID + "/api-key", Description: "Set the DeepInfra API key"},
+			{Method: "PUT", Path: "/" + pluginID + "/api-key", Description: "Set a provider API key"},
 		},
 		Resources: []pluginapi.ResourceRoute{
-			{Path: "/dashboard", Menu: "DeepInfra Autoscale", Description: "Model dashboard"},
+			{Path: "/dashboard", Menu: "GPU Autoscale", Description: "Model dashboard"},
 		},
 	}
 	return envelope(resp, nil)
@@ -40,7 +39,6 @@ type rpcManagementRegistration struct {
 	Resources []pluginapi.ResourceRoute   `json:"resources,omitempty"`
 }
 
-// managementRequest mirrors pluginapi.ManagementRequest plus the host callback id.
 type managementRequest struct {
 	Method         string              `json:"Method"`
 	Path           string              `json:"Path"`
@@ -86,16 +84,29 @@ func handleManagementHandle(req []byte) []byte {
 	return envelope(jsonResponse(http.StatusNotFound, map[string]string{"error": "not found"}), nil)
 }
 
-// --- handlers ---
+type providerView struct {
+	ID         string      `json:"id"`
+	Label      string      `json:"label"`
+	Configured bool        `json:"configured"`
+	Error      string      `json:"error,omitempty"`
+	GPUs       []gpuOption `json:"gpus"`
+	ColdStart  string      `json:"cold_start"`
+}
 
 type modelView struct {
 	ID                string         `json:"id"`
+	Provider          string         `json:"provider"`
 	DisplayName       string         `json:"display_name,omitempty"`
 	HFRepo            string         `json:"hf_repo"`
 	Revision          string         `json:"revision,omitempty"`
 	GPUs              []string       `json:"gpus"`
 	GPU               string         `json:"gpu,omitempty"`
 	Context           int64          `json:"context"`
+	Runtime           string         `json:"runtime,omitempty"`
+	Image             string         `json:"image,omitempty"`
+	ExtraArgs         []string       `json:"extra_args,omitempty"`
+	DiskGB            int            `json:"disk_gb,omitempty"`
+	Volume            string         `json:"volume,omitempty"`
 	Quantization      string         `json:"quantization,omitempty"`
 	ToolParser        string         `json:"tool_parser,omitempty"`
 	ReasoningParser   string         `json:"reasoning_parser,omitempty"`
@@ -106,8 +117,8 @@ type modelView struct {
 	LoopGuard         string         `json:"loop_guard,omitempty"`
 	MaxInputTokens    int64          `json:"max_input_tokens,omitempty"`
 	Status            string         `json:"status"`
-	MinInstances      int            `json:"min_instances"`
 	DeployID          string         `json:"deploy_id,omitempty"`
+	Endpoint          string         `json:"endpoint,omitempty"`
 	LastUsedUnix      int64          `json:"last_used_unix"`
 	USDPerHour        float64        `json:"usd_per_hour"`
 	Error             string         `json:"error,omitempty"`
@@ -115,51 +126,118 @@ type modelView struct {
 
 func listModelsResponse(cb string) pluginapi.ManagementResponse {
 	models := modelStore.list()
-	gpus, _ := diGPUs(cb) // best-effort; prices/catalog
+	byProvider := map[string][]*Model{}
+	for _, m := range models {
+		byProvider[m.Provider] = append(byProvider[m.Provider], m)
+	}
 
-	// Index live deployments. On a list failure every status is unknown, not scaled-to-zero, so a
-	// dead key or a DeepInfra outage can't make a billing deployment look stopped.
-	depByID := map[string]*diDeployment{}
-	all, listErr := diList(cb)
-	if listErr == nil {
-		for i := range all {
-			dep := &all[i]
-			for _, m := range models {
-				if dep.matchesModel(m) {
-					depByID[m.ID] = dep
+	providers := allProviders()
+	providerViews := make([]providerView, 0, len(providers))
+	depByModelID := map[string]*deployment{}
+	pricesByProvider := map[string]map[string]float64{}
+	statusFailed := map[string]bool{}
+
+	for _, p := range providers {
+		providerID := p.id()
+		configured := providerCredential(providerID) != ""
+		view := providerView{
+			ID:         providerID,
+			Label:      p.label(),
+			Configured: configured,
+			GPUs:       []gpuOption{},
+			ColdStart:  p.coldStart(),
+		}
+		if !configured {
+			statusFailed[providerID] = true
+			providerViews = append(providerViews, view)
+			continue
+		}
+
+		gpus, gpuErr := p.gpus(cb, nil, false)
+		if gpuErr != nil {
+			view.Error = gpuErr.Error()
+		} else if gpus != nil {
+			view.GPUs = gpus
+			prices := make(map[string]float64, len(gpus))
+			for _, g := range gpus {
+				prices[g.Name] = g.USDPerHour
+			}
+			pricesByProvider[providerID] = prices
+		}
+
+		if group := byProvider[providerID]; len(group) > 0 {
+			deps, statusErr := p.status(cb, group)
+			if statusErr != nil {
+				statusFailed[providerID] = true
+				view.Error = statusErr.Error()
+			} else {
+				for id, dep := range deps {
+					depByModelID[id] = dep
 				}
 			}
 		}
-	}
-
-	prices := make(map[string]float64, len(gpus))
-	for _, g := range gpus {
-		prices[g.Name] = g.USDPerHour
+		providerViews = append(providerViews, view)
 	}
 
 	views := make([]modelView, 0, len(models))
 	for _, m := range models {
 		lastUsed, _ := modelStore.activity(m.ID)
-		dep := depByID[m.ID]
-		usd, ok := prices[m.GPU]
-		if !ok {
-			usd = gpuPrice(m.GPU) // not in this catalog fetch
+		dep := depByModelID[m.ID]
+		activeGPU := m.GPU
+		if dep != nil && dep.GPU != "" {
+			activeGPU = dep.GPU
 		}
+		usd := pricesByProvider[m.Provider][activeGPU]
 		v := modelView{
-			ID: m.ID, DisplayName: m.DisplayName, HFRepo: m.HFRepo, Revision: m.Revision, GPUs: m.GPUs, GPU: m.GPU,
-			Context: m.Context, Quantization: m.Quantization, ToolParser: m.ToolParser,
-			ReasoningParser: m.ReasoningParser, EnableThinking: m.EnableThinking, MaxBatchSize: m.MaxBatchSize, GenerationConfig: m.GenerationConfig,
-			SpeculativeConfig: m.SpeculativeConfig, LoopGuard: m.LoopGuard, MaxInputTokens: m.MaxInputTokens, DeployID: m.DeployID, LastUsedUnix: lastUsed, USDPerHour: usd,
-			Status: "scaled-to-zero", MinInstances: 0, Error: modelStore.provisionError(m.ID),
+			ID:                m.ID,
+			Provider:          m.Provider,
+			DisplayName:       m.DisplayName,
+			HFRepo:            m.HFRepo,
+			Revision:          m.Revision,
+			GPUs:              m.GPUs,
+			GPU:               activeGPU,
+			Context:           m.Context,
+			Runtime:           m.Runtime,
+			Image:             m.Image,
+			ExtraArgs:         m.ExtraArgs,
+			DiskGB:            m.DiskGB,
+			Volume:            m.Volume,
+			Quantization:      m.Quantization,
+			ToolParser:        m.ToolParser,
+			ReasoningParser:   m.ReasoningParser,
+			EnableThinking:    m.EnableThinking,
+			MaxBatchSize:      m.MaxBatchSize,
+			GenerationConfig:  m.GenerationConfig,
+			SpeculativeConfig: m.SpeculativeConfig,
+			LoopGuard:         m.LoopGuard,
+			MaxInputTokens:    m.MaxInputTokens,
+			Status:            "scaled-to-zero",
+			DeployID:          m.DeployID,
+			Endpoint:          m.Endpoint,
+			LastUsedUnix:      lastUsed,
+			USDPerHour:        usd,
+			Error:             modelStore.provisionError(m.ID),
 		}
-		if listErr != nil {
+		if _, err := lookupProvider(m.Provider); err != nil {
 			v.Status = "unknown"
-		}
-		if dep != nil {
+			if v.Error == "" {
+				v.Error = err.Error()
+			}
+		} else if statusFailed[m.Provider] {
+			v.Status = "unknown"
+		} else if dep != nil {
+			if dep.Status == "running" {
+				modelStore.markLastRunning(m.ID, time.Now().Unix())
+			}
 			v.Status = dashboardStatus(dep)
-			v.DeployID = dep.DeployID
-			if dep.Settings != nil {
-				v.MinInstances = dep.Settings.MinInstances
+			v.DeployID = dep.ID
+			if dep.Endpoint != "" {
+				v.Endpoint = dep.Endpoint
+			}
+		} else if m.DeployID == "" && m.DeployName != "" {
+			since := modelStore.createUncertainAt(m.ID)
+			if since == 0 || time.Now().Unix()-since < createGracePeriod {
+				v.Status = "deploying"
 			}
 		}
 		views = append(views, v)
@@ -167,32 +245,41 @@ func listModelsResponse(cb string) pluginapi.ManagementResponse {
 
 	cfg := getConfig()
 	resp := map[string]any{
-		"models":       views,
-		"gpus":         gpus,
-		"idle_minutes": cfg.IdleMinutes,
-		"api_key_set":  apiKey() != "",
-	}
-	if listErr != nil {
-		resp["deepinfra_error"] = listErr.Error()
+		"models":            views,
+		"providers":         providerViews,
+		"idle_minutes":      cfg.IdleMinutes,
+		"nebius_project_id": cfg.NebiusProjectID,
 	}
 	return jsonResponse(http.StatusOK, resp)
 }
 
 func setAPIKeyResponse(body []byte) pluginapi.ManagementResponse {
 	var req struct {
-		APIKey string `json:"api_key"`
+		Provider string `json:"provider"`
+		APIKey   string `json:"api_key"`
 	}
 	if err := json.Unmarshal(body, &req); err != nil {
 		return jsonResponse(http.StatusBadRequest, map[string]string{"error": "decode request: " + err.Error()})
 	}
-	key := strings.TrimSpace(req.APIKey)
-	if key == "" || strings.ContainsAny(key, " \t\r\n") {
-		return jsonResponse(http.StatusBadRequest, map[string]string{"error": "invalid API key"})
+
+	providerID := strings.TrimSpace(req.Provider)
+	if providerID == "" {
+		providerID = providerDeepInfra
 	}
-	if err := saveAPIKey(key); err != nil {
+	p, err := lookupProvider(providerID)
+	if err != nil {
+		return jsonResponse(http.StatusBadRequest, map[string]string{"error": err.Error()})
+	}
+
+	key := strings.TrimSpace(req.APIKey)
+	if err := p.validateCredential(key); err != nil {
+		return jsonResponse(http.StatusBadRequest, map[string]string{"error": err.Error()})
+	}
+
+	if err := saveProviderCredential(providerID, key); err != nil {
 		return jsonResponse(http.StatusInternalServerError, map[string]string{"error": "could not save API key: " + err.Error()})
 	}
-	return jsonResponse(http.StatusOK, map[string]bool{"api_key_set": true})
+	return jsonResponse(http.StatusOK, map[string]any{"ok": true, "provider": providerID, "configured": true})
 }
 
 func addModelResponse(body []byte) pluginapi.ManagementResponse {
@@ -200,74 +287,75 @@ func addModelResponse(body []byte) pluginapi.ManagementResponse {
 	if err := json.Unmarshal(body, &m); err != nil {
 		return jsonResponse(http.StatusBadRequest, map[string]string{"error": "decode model: " + err.Error()})
 	}
+	// Linkage fields are owned by the plugin, never accepted from the dashboard.
+	m.DeployID, m.DeployName, m.GPU, m.Endpoint, m.EndpointKey = "", "", "", "", ""
 	m.normalize()
-	m.GPU = "" // set when a deployment is created
 	if err := m.validate(); err != nil {
 		return jsonResponse(http.StatusBadRequest, map[string]string{"error": err.Error()})
 	}
 	if modelStore.has(m.ID) {
 		return jsonResponse(http.StatusConflict, map[string]string{"error": "model " + m.ID + " already exists"})
 	}
-	// Lazy provisioning: registering a model does not create GPUs. It becomes routable immediately
-	// and provisions on first request (or an explicit Wake), so adding costs nothing.
+	public := m.public()
 	if err := modelStore.add(&m); err != nil {
-		// add() rolls back on a persistence failure, so this is not a durable add.
 		return jsonResponse(http.StatusInternalServerError, map[string]string{"error": "could not persist model: " + err.Error()})
 	}
-	return jsonResponse(http.StatusOK, map[string]any{"ok": true, "model": m})
+	return jsonResponse(http.StatusOK, map[string]any{"ok": true, "model": public})
 }
 
-// updateModelResponse replaces a model's settings (its id is fixed). A change the running deployment
-// can't pick up deletes the deployment, so the next request provisions one with the new settings.
 func updateModelResponse(cb string, body []byte) pluginapi.ManagementResponse {
 	var m Model
 	if err := json.Unmarshal(body, &m); err != nil {
 		return jsonResponse(http.StatusBadRequest, map[string]string{"error": "decode model: " + err.Error()})
 	}
+	m.DeployID, m.DeployName, m.GPU, m.Endpoint, m.EndpointKey = "", "", "", "", ""
 	m.normalize()
 	if err := m.validate(); err != nil {
 		return jsonResponse(http.StatusBadRequest, map[string]string{"error": err.Error()})
 	}
+
 	unlock := modelStore.lock(m.ID)
 	defer unlock()
 	old, ok := modelStore.get(m.ID)
 	if !ok {
 		return jsonResponse(http.StatusNotFound, map[string]string{"error": "model " + m.ID + " not found"})
 	}
-	m.DeployID, m.DeepInfraName, m.GPU = old.DeployID, old.DeepInfraName, old.GPU
-	redeploy := m.needsRedeploy(old) && (old.DeployID != "" || old.DeepInfraName != "")
+
+	m.DeployID, m.DeployName, m.GPU, m.Endpoint, m.EndpointKey = old.DeployID, old.DeployName, old.GPU, old.Endpoint, old.EndpointKey
+	redeploy := m.needsRedeploy(old) && (old.DeployID != "" || old.DeployName != "")
 	if redeploy {
 		if err := deleteDeployment(cb, old); err != nil {
 			return jsonResponse(http.StatusBadGateway, map[string]string{"error": "delete deployment: " + err.Error()})
 		}
-		m.DeployID, m.DeepInfraName, m.GPU = "", "", ""
+		m.DeployID, m.DeployName, m.GPU, m.Endpoint, m.EndpointKey = "", "", "", "", ""
 		modelStore.clearRunning(m.ID)
+		modelStore.clearCreateUncertain(m.ID)
 	}
-	changed := m.settingsChanged(old) // before update: the store owns &m afterwards and ensureRunning may write it
+
+	id := m.ID
+	changed := m.settingsChanged(old)
+	public := m.public()
 	if err := modelStore.update(&m); err != nil {
 		return jsonResponse(http.StatusInternalServerError, map[string]string{"error": "could not persist model: " + err.Error()})
 	}
+
 	if changed {
-		modelStore.clearFailedGPUs(m.ID) // the settings that failed on a GPU are gone; a GPU-list-only edit keeps them
+		modelStore.clearFailedGPUs(id)
 	}
-	modelStore.setProvisionError(m.ID, "")
-	return jsonResponse(http.StatusOK, map[string]any{"ok": true, "model": m, "redeployed": redeploy})
+	modelStore.setProvisionError(id, "")
+	return jsonResponse(http.StatusOK, map[string]any{"ok": true, "model": public, "redeployed": redeploy})
 }
 
 func removeModelResponse(cb, id string) pluginapi.ManagementResponse {
 	if id == "" {
 		return jsonResponse(http.StatusBadRequest, map[string]string{"error": "missing id"})
 	}
-	// Hold the per-id lock so teardown can't race a concurrent provision into an orphaned
-	// (billing-but-untracked) deployment; delete by the recorded deploy id (authoritative).
 	unlock := modelStore.lock(id)
 	defer unlock()
 	m, ok := modelStore.get(id)
 	if !ok {
 		return jsonResponse(http.StatusNotFound, map[string]string{"error": "model " + id + " not found"})
 	}
-	// Tear down the deployment first so removal also stops billing; only drop the model on success,
-	// so a failed delete keeps the linkage for retry rather than orphaning the deployment.
 	if err := deleteDeployment(cb, m); err != nil {
 		return jsonResponse(http.StatusBadGateway, map[string]string{"error": "delete deployment: " + err.Error()})
 	}
@@ -287,8 +375,6 @@ func actionResponse(cb, id string, fn func(string, string) error) pluginapi.Mana
 	}
 	return jsonResponse(http.StatusOK, map[string]any{"ok": true})
 }
-
-// --- response builders ---
 
 func jsonResponse(status int, payload any) pluginapi.ManagementResponse {
 	body, _ := json.Marshal(payload)

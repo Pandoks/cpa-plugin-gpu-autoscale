@@ -13,7 +13,7 @@ import (
 func dispatch(method string, req []byte) (out []byte) {
 	defer func() {
 		if v := recover(); v != nil {
-			hostLog("warn", fmt.Sprintf("deepinfra-autoscale: recovered from a panic in %s: %v", method, v))
+			hostLog("warn", fmt.Sprintf("gpu-autoscale: recovered from a panic in %s: %v", method, v))
 			out = errorEnvelope("panic", fmt.Sprintf("%v", v))
 		}
 	}()
@@ -25,7 +25,7 @@ func dispatch(method string, req []byte) (out []byte) {
 	case pluginabi.MethodModelStatic:
 		return handleModelStatic()
 	case pluginabi.MethodModelForAuth:
-		return envelope(pluginapi.ModelResponse{Provider: "deepinfra"}, nil)
+		return envelope(pluginapi.ModelResponse{Provider: pluginID}, nil)
 
 	case pluginabi.MethodModelRoute:
 		return handleModelRoute(req)
@@ -51,15 +51,13 @@ func dispatch(method string, req []byte) (out []byte) {
 		// Stop the ticker cleanly while the host is still alive, so it can't fire after the plugin
 		// is unloaded/replaced. Running deployments are intentionally left as-is: a config reload
 		// quiesces too, and the replacement instance re-adopts them (bounded by the idle window);
-		// a real CPA shutdown relies on that re-adoption on restart plus a DeepInfra spending limit.
+		// a real CPA shutdown relies on that re-adoption on restart plus provider spending limits.
 		stopAutoscaler()
 		return envelope(struct{}{}, nil)
 	}
 	return errorEnvelope("unknown_method", fmt.Sprintf("unknown method %q", method))
 }
 
-// handleLifecycle processes register/reconfigure: parse delivered config, (re)load the model
-// state file, and start the autoscaler. Both methods return the same registration.
 func handleLifecycle(req []byte) []byte {
 	var life struct {
 		ConfigYAML    []byte `json:"config_yaml"`
@@ -68,7 +66,10 @@ func handleLifecycle(req []byte) []byte {
 	_ = json.Unmarshal(req, &life)
 	cfg := applyConfigYAML(life.ConfigYAML)
 	modelStore.load(cfg.StateFile)
-	loadAPIKey(cfg.StateFile)
+	loadCredentials(cfg.StateFile)
+	for _, p := range allProviders() {
+		p.resetCache()
+	}
 	startAutoscaler()
 	return envelope(registration(), nil)
 }
@@ -78,10 +79,10 @@ func registration() map[string]any {
 	return map[string]any{
 		"schema_version": pluginabi.SchemaVersion,
 		"metadata": pluginapi.Metadata{
-			Name:             "deepinfra-autoscale",
+			Name:             "GPU Autoscale",
 			Version:          strings.TrimPrefix(version, "v"), // the panel prefixes its own "v"
 			Author:           "Pandoks",
-			GitHubRepository: "https://github.com/Pandoks/cpa-plugin-deepinfra-autoscale",
+			GitHubRepository: "https://github.com/Pandoks/cpa-plugin-gpu-autoscale",
 		},
 		"capabilities": capabilities{
 			ModelProvider:         true,
@@ -115,18 +116,17 @@ func envelope(result any, err error) []byte {
 		err = errMarshal
 	}
 	if err != nil {
-		return errorEnvelope("deepinfra_autoscale", err.Error())
+		return errorEnvelope("gpu_autoscale", err.Error())
 	}
 	out, _ := json.Marshal(pluginabi.Envelope{OK: true, Result: raw})
 	return out
 }
 
-// handleModelStatic returns the current managed model set for /v1/models.
 func handleModelStatic() []byte {
 	models := modelStore.list()
 	infos := make([]pluginapi.ModelInfo, 0, len(models))
 	for _, m := range models {
 		infos = append(infos, m.toModelInfo())
 	}
-	return envelope(pluginapi.ModelResponse{Provider: "deepinfra", Models: infos}, nil)
+	return envelope(pluginapi.ModelResponse{Provider: pluginID, Models: infos}, nil)
 }
